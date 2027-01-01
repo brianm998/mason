@@ -457,6 +457,18 @@ pub fn world_new_tests(landing_toml: &str) -> W {
 /// Every run appends a line to `log`: `alpha`, `regression`, or `newtests NAME...`. While the
 /// file `hold` exists, `alpha` waits (after logging) until it is stopped or the file is gone.
 pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
+    minimum_world(landing_toml, log, hold, false)
+}
+
+/// [`world_minimum`] with `cargo-workspace` in the place of `alpha`, its command through a
+/// stand-in for `scripts/test-shard.py` that takes a first list (decision 4737): it says the set
+/// is running, logs `first`, waits while `hold` exists, reports `r_one` passed, logs `first-done`
+/// and then `rest`, and waits while `<hold>.rest` exists.
+pub fn world_first(landing_toml: &str, log: &Path, hold: &Path) -> W {
+    minimum_world(landing_toml, log, hold, true)
+}
+
+fn minimum_world(landing_toml: &str, log: &Path, hold: &Path, first: bool) -> W {
     let s = Scratch::new("true", json!({"steps": {}}));
     s.write_project("scratch", "true", "");
     let mut definition = def().replacen(
@@ -472,9 +484,22 @@ pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
     definition.push_str(
         "\n[suite.regression]\ncommand = \"sh regression.sh\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\nkeep_on_skip = true\n\n[step.test]\ntype = \"test\"\ncategory = \"testing\"\nsuites = [\"alpha\", \"beta\"]\nuses = { compile = 1 }\nnext = \"land\"\non_red = \"develop\"\nmax_rounds = 3\n\n[resource.compile]\ncount = 1\n",
     );
+    if first {
+        definition = definition
+            .replace("[suite.alpha]", "[suite.cargo-workspace]")
+            .replace("\"alpha\"", "\"cargo-workspace\"")
+            .replace("sh alpha.sh", "sh test-shard.py");
+    }
     let (log, hold) = (
         q(&log.display().to_string()),
         q(&hold.display().to_string()),
+    );
+    let shard = format!(
+        "#!/bin/sh\nr=$(sed -n 's/.*\"first_report\":\"\\([^\"]*\\)\".*/\\1/p' \"$MASON_RUN_JSON\")\n\
+         [ -n \"$r\" ] && echo '{{\"done\":false}}' > \"$r\" && echo first >> {log}\n\
+         while [ -f {hold} ]; do sleep 0.1; done\n\
+         [ -n \"$r\" ] && echo '{{\"done\":true,\"passed\":[\"r_one\"]}}' > \"$r\" && echo first-done >> {log}\n\
+         echo rest >> {log}\nwhile [ -f {hold}.rest ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
     );
     let alpha = format!(
         "#!/bin/sh\ncase ${{PWD##*/}} in scratch-entry*) echo entry-alpha >> {log} ;; *) echo alpha >> {log} ;; esac\necho \"alpha-in ${{PWD##*/}}\" >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
@@ -502,6 +527,11 @@ pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
         ),
         ("shared.txt", "base\n"),
     ];
+    let mut all = all;
+    if first {
+        all.push(("test-shard.py", &shard));
+        all.push((".mason/regression-tests.txt", "-p a --lib -- r_one\n"));
+    }
     s.push_files(&all, "project setup");
     sh(&s.repo, &["fetch", "-q", "origin"]);
     let d = s.start_with(|c| {

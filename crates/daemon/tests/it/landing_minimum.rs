@@ -192,6 +192,34 @@ fn land_now_keeps_results_and_runs_only_the_missing_minimum() {
         .filter(|l| l.starts_with("alpha-in scratch-b"))
         .count();
     assert_eq!(by_landing, 1, "{:?}", lines(&p.log));
+
+    // Decision 4737: the set runs as the first part of the cargo run. Land now waits for that
+    // part, and after it ends the run and keeps the set's result.
+    for during in [true, false] {
+        let p = probe();
+        let rest = p.hold.with_extension("rest");
+        std::fs::write(&rest, "").unwrap();
+        if during {
+            std::fs::write(&p.hold, "").unwrap();
+        }
+        let toml = ONE.replace("alpha", "cargo-workspace");
+        let w = world_first(&toml, &p.log, &p.hold);
+        let t = w.task("running", &[("a/new.rs", "#[test]\nfn added_one() {}\n")]);
+        let at = if during { "first" } else { "rest" };
+        wait_for("the cargo run", 180, || count(&p.log, at) == 1);
+        mark_land_now(&w, t);
+        if during {
+            // Not a deadline: it gives a run that Land now wrongly ends the time to be ended.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            std::fs::remove_file(&p.hold).unwrap();
+        }
+        // `<hold>.rest` stays: the task lands only if the run is ended.
+        wait_for("it to land", 180, || w.landed(t));
+        assert_eq!(count(&p.log, "first-done"), 1, "{:?}", lines(&p.log));
+        assert_eq!(count(&p.log, "regression"), 0, "{:?}", lines(&p.log));
+        assert_eq!(named(&p.log), vec!["added_one"], "{:?}", lines(&p.log));
+        std::fs::remove_file(&rest).unwrap();
+    }
 }
 
 #[test]

@@ -22,6 +22,9 @@ name filters and runs `cargo nextest run` instead:
 `skip` in `.mason/run.json` (tests already known green) becomes a nextest filterset that leaves
 them out. `shard_lists` and `first` are not read: the hash partition replaces the lists and every
 test runs to the end anyway.
+
+`first_lines` (test-shard.py, s4984) is a `cargo nextest run` of its own before the others, and the
+others leave out what it ran.
 """
 
 import argparse
@@ -83,6 +86,7 @@ class Converter:
         self.failed = {}    # (binary, name) -> (seconds, kind) of the last failed attempt, not yet reported
         self.attempts = {}  # (binary, name) -> how many attempts nextest gives it, once it retries
         self.binaries = set()
+        self.results = []   # (binary, name, passed), one per result line
         self.passed = self.red = self.flaky = self.timed_out = 0
 
     def feed(self, raw):
@@ -108,6 +112,7 @@ class Converter:
                 return []
             return self._red(key, secs_f, kind)
         self.done.add(key)
+        self.results.append((binary, name, True))
         prior = self.failed.pop(key, None)
         if prior is not None or kind.startswith("FLAKY") or (attempt and int(attempt) > 1):
             self.flaky += 1
@@ -123,6 +128,7 @@ class Converter:
         self.done.add(key)
         self.failed.pop(key, None)
         self.red += 1
+        self.results.append((key[0], key[1], False))
         out = []
         if kind in TIMED_OUT:
             self.timed_out += 1
@@ -259,7 +265,62 @@ def skip_filter(skip):
     return expr if len(expr) <= MAX_EXPR else None
 
 
-def build_commands(groups, shard, shards, archive_dir=None, skip=None, extra=()):
+def binary_of(binary):
+    """(pkg, kind, target) of a nextest binary id: `pkg`, `pkg::bin/NAME` or `pkg::NAME`."""
+    pkg, sep, target = binary.partition("::")
+    if not sep:
+        return pkg, "lib", pkg
+    if target.startswith("bin/"):
+        return pkg, "bin", target[4:]
+    return pkg, "test", target
+
+
+def first_filter(first):
+    """The filterset of the first list's lines."""
+    parts = []
+    for l in first.lines:
+        kinds = [f"binary(={n})" if k == "test" else f"kind({k})" for k, n in l["targets"]]
+        expr = f"package(={l['pkg']}) & ({' | '.join(kinds)})"
+        if l["names"]:
+            eq = "=" if l["exact"] else ""
+            expr += " & (" + " | ".join(f"test({eq}{n})" for n in l["names"]) + ")"
+        parts.append(f"({expr})")
+    return " | ".join(parts)
+
+
+def ran_filter(results):
+    """The filterset that leaves out the tests of `results`, or None (nothing, or too long: they
+    then run again)."""
+    by_binary = {}
+    for binary, name, _ in results:
+        by_binary.setdefault(binary_of(binary), []).append(name)
+    parts = []
+    for (pkg, kind, target), names in by_binary.items():
+        where = {"lib": "kind(lib)", "bin": f"kind(bin) & binary(={target})"}.get(kind, f"binary(={target})")
+        tests = " | ".join(f"test(={n})" for n in names)
+        parts.append(f"(package(={pkg}) & {where} & ({tests}))")
+    expr = "not (" + " | ".join(parts) + ")"
+    return expr if parts and len(expr) <= MAX_EXPR else None
+
+
+def run_first(first, groups, conv):
+    """`cargo nextest run` for the first list alone. Returns its exit status."""
+    g = groups[0]
+    words, _ = nextest_filters(dict(g, flags=first.flags(g["flags"])), False)
+    cmd = ["cargo", "nextest", "run", "--no-fail-fast", "--no-tests=pass", "--color", "never"]
+    cmd += words + ["-E", first_filter(first)]
+    env = dict(g["env"])
+    # The run's build may have built the helper binaries of its own pick only.
+    if not _load_shard_helpers().needs_helpers(groups):
+        env.pop("MASON_TEST_HELPERS_BUILT", None)
+    env.setdefault("NO_COLOR", "1")
+    rc = run_converted(cmd, env, conv)
+    for binary, name, ok in conv.results:
+        first.note(*binary_of(binary), name, ok)
+    return rc
+
+
+def build_commands(groups, shard, shards, archive_dir=None, skip=None, extra=(), ran=None):
     """The `cargo nextest run` commands, one per group, as argument lists."""
     cmds = []
     skip = skip or set()
@@ -283,7 +344,7 @@ def build_commands(groups, shard, shards, archive_dir=None, skip=None, extra=())
         else:
             picks, left_out = [None], skip_filter(skip)
         for pick in picks:
-            exprs = [e for e in (selector, left_out, pick) if e]
+            exprs = [e for e in (selector, left_out, ran, pick) if e]
             if exprs:
                 cmd += ["-E", " & ".join(f"({e})" for e in exprs)]
         if shards > 1:
@@ -483,6 +544,8 @@ def main():
         return 1
     # In MASON's own file the test groups' names are apart from the credited ones.
     leave = set(plan.get("leave") or []) if args.run_json == listed else set()
+    # Written before any build: the report is there for as long as the set runs.
+    first = None if args.plan or prebuilt else ts.first_set(plan, groups, shards)
     cmds = build_commands(groups, shard, shards, prebuilt, skip | leave)
     if args.plan:
         for c, _ in cmds:
@@ -496,6 +559,12 @@ def main():
                 # Before the copies in the archive, whose `masond` lacks the test hooks.
                 g["env"]["MASON_PREBUILT_BINS"] = bins
     conv, failed = Converter(), []
+    if first and first.lines:
+        if run_first(first, groups, conv) != 0:
+            failed.append("the first list")
+        cmds = build_commands(groups, shard, shards, prebuilt, skip | leave, ran=ran_filter(conv.results))
+    if first:
+        first.write(True)
     for cmd, genv in cmds:
         e = dict(genv)
         e.setdefault("NO_COLOR", "1")

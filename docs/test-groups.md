@@ -139,11 +139,21 @@ through a helper in another file is not seen.
 A test that a smoke or regression set line names is never left out: some of them read the whole
 source tree (the config census), which the selection cannot see.
 
-A batch runs the regression set once (decision 4380). What the `regression` suite, which runs
-first, passed is left out of the `cargo-workspace` run of the same round on the same tree, and the
-note says "N regression test(s) not run again: the regression suite passed them on this tree". A
-red or cut run of that suite leaves nothing out, nor does a forced whole run, a search for the
-culprit, a member with `--testing-override full`, or a tree that changed between the two runs.
+A batch runs the regression set once (decisions 4380 and 4737). Where the round runs
+`cargo-workspace` on this Mac through `scripts/test-shard.py`, that run takes the set as its first
+part: the lines of `.mason/regression-tests.txt` go to it as `first_lines`, their tests run before
+all others with the lines' own packages and targets, a red there stops nothing, and no test runs
+there twice. The `regression` suite is recorded as passed on the tree once every name of the set
+has passed, whatever becomes of the rest of the run. Land now waits for that part and may end the
+run after it. A red that the cargo run names is judged and rerun there. A name that did not run, or
+a red the cargo run does not name, and the `regression` suite runs by itself after it.
+
+Elsewhere (the quick route, a batch without that cargo run, skipped testing, a run on GitHub or a
+node) the `regression` suite runs first, by itself, and what it passed is left out of the
+`cargo-workspace` run of the same round on the same tree; the note says "N regression test(s) not
+run again: the regression suite passed them on this tree". A red or cut run of that suite leaves
+nothing out, nor does a forced whole run, a search for the culprit, a member with
+`--testing-override full`, or a tree that changed between the two runs.
 
 It also runs when it is on the known-red ledger, when a member was filed to fix it, or when it
 was red for a member in its last round or in this batch. "Tests the batch adds or edits always

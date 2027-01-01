@@ -144,7 +144,7 @@ pub(super) fn compile_slot(
 }
 
 /// Is a run of `suite` under `id_prefix` sent off this Mac, where the build is part of the run?
-fn runs_off(d: &Daemon, project: &str, id_prefix: &str, suite: &Suite) -> bool {
+pub(crate) fn runs_off(d: &Daemon, project: &str, id_prefix: &str, suite: &Suite) -> bool {
     crate::place::coordinator_only(d)
         || crate::batch_home::batch_of(id_prefix)
             .is_some_and(|b| crate::place::batch_suite_on_node(d, project, b, suite, None))
