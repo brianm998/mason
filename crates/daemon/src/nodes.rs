@@ -1743,7 +1743,7 @@ fn landing_rank(d: &Daemon, id: &str) -> Option<(mason_core::TaskId, mason_sched
     Some(ranked.unwrap_or_else(|| {
         let now = crate::daemon::now_ms();
         (
-            mason_core::TaskId(0),
+            crate::sched::NO_TASK,
             mason_scheduler::Rank::new(false, 0, 0, now, 0, false).landing(),
         )
     }))

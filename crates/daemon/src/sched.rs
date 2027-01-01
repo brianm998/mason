@@ -1436,7 +1436,7 @@ impl Lease {
         Giver {
             b: self.b.clone(),
             id: self.id,
-            task: self.task.unwrap_or(TaskId(0)),
+            task: self.task.unwrap_or(NO_TASK),
             rank: self.rank,
             asked_ms: self.asked_ms,
             label: self.label.clone(),
@@ -1465,6 +1465,11 @@ pub struct Standing {
     /// The task fixes a red on the base: its requests go ahead of all other pipeline work.
     pub red_fix: bool,
 }
+
+/// The task of a broker request that is for none (a landing's own runs, a schedule, `mason
+/// push`): the broker files it under no task, so its wait is nobody's. Not `TaskId(0)`, which is
+/// a real task, the first one ever filed (s4967).
+pub const NO_TASK: TaskId = TaskId(u64::MAX);
 
 /// The origin of a request made by a person at a terminal (s552).
 pub const PERSON: &str = "person";
@@ -3112,13 +3117,12 @@ impl Broker {
                 .max_by_key(|w| (w.since, w.id))
                 .map(|w| w.id);
             let Some(id) = youngest else { continue };
-            let task = st.lease_tasks.get(&id).copied();
+            // A request for no task asks under `NO_TASK` why it failed.
+            let task = st.lease_tasks.get(&id).copied().unwrap_or(NO_TASK);
             tracing::error!(%resource, id, "self-deadlock: failing the youngest self-waiting check ({DEADLOCK_RETRY})");
             st.ledger.release(id);
             st.self_waits.remove(&id);
-            if let Some(t) = task {
-                st.deadlock_failed.insert(t);
-            }
+            st.deadlock_failed.insert(task);
             st.deadlock_failed_at.insert(resource.clone(), now);
             st.deadlock_since.remove(resource);
             self.cv.notify_all();
@@ -4433,7 +4437,9 @@ impl Broker {
             {
                 let State { asked, ledger, .. } = &mut *st;
                 asked.retain(|i, _| ledger.holds(*i) || ledger.is_waiting(*i));
-                asked.insert(id, task);
+                if task != NO_TASK {
+                    asked.insert(id, task);
+                }
             }
             if let Some(h) = hop {
                 st.hops.insert(id, h);
@@ -4441,7 +4447,8 @@ impl Broker {
             if let Some(held) = blocks {
                 st.self_waits.insert(id, held);
             }
-            if beside {
+            if task == NO_TASK {
+            } else if beside {
                 st.lease_tasks.insert(id, task);
             } else {
                 st.by_task.insert(task, id);

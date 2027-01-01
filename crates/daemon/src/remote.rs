@@ -6533,7 +6533,7 @@ fn fallback_request(
     }
     let owner = task.and_then(|t| d.world().ok().and_then(|w| w.tasks.get(&t).cloned()));
     let rank = fallback_rank(d, task, owner.as_ref(), def.as_deref());
-    Some((needs, rank, task.unwrap_or(mason_core::TaskId(0))))
+    Some((needs, rank, task.unwrap_or(crate::sched::NO_TASK)))
 }
 
 /// A lease taken ahead of the fallback (#1025), waiting for the run's caller to ask for it.

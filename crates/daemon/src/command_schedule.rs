@@ -114,7 +114,7 @@ pub fn run(
         let rank =
             mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now, 0, false).maintenance();
         match d.broker.acquire_beside(
-            mason_core::TaskId(0),
+            crate::sched::NO_TASK,
             &format!("schedule {key}"),
             rank,
             needs,
