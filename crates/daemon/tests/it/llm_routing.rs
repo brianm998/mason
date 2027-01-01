@@ -62,6 +62,7 @@ fn a_local_model_account_takes_only_what_the_hosted_accounts_cannot() {
     )
     .unwrap();
     // The stand-in keeps codex startable whether or not the machine has one installed.
+    // `codex_bin` is set: with no `codex` on PATH the daemon leaves that adapter out.
     s.write_project(
         "scratch",
         "test -f hello.txt",
