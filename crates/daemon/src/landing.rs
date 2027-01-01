@@ -6032,13 +6032,21 @@ pub const EXIT_OWED: &str = "exit scripts owed to the post-land run";
 pub const OVERLAP_OWED: &str = "tests left out by the overlap rule: post-land run owed";
 
 /// Files whose change on the base means a task tested before it cannot be trusted without a
-/// full run, whatever else it touches: they change what everything builds against.
-fn shifts_everything(f: &str) -> bool {
-    let name = f.rsplit('/').next().unwrap_or(f);
-    matches!(
-        name,
-        "Cargo.toml" | "Cargo.lock" | "build.rs" | "rust-toolchain.toml"
-    )
+/// full run: they change what everything builds against. A changed `Cargo.lock` counts only for
+/// a task that changed it or a `Cargo.toml` (#4990), or whose files are not known: the build and
+/// the regression set run on the merged tree before such a landing, the full run after it.
+fn shifts_everything(f: &str, task: &BTreeSet<String>) -> bool {
+    let name = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
+    match name(f).as_str() {
+        "Cargo.toml" | "build.rs" | "rust-toolchain.toml" => true,
+        "Cargo.lock" => {
+            task.is_empty()
+                || task
+                    .iter()
+                    .any(|t| matches!(name(t).as_str(), "Cargo.toml" | "Cargo.lock"))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a change to `files` touches the landing code itself (#3025).
@@ -6327,8 +6335,8 @@ pub fn unproven_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<
 
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
 /// head sits on the base's current tip, or the base moved only in files the task does not touch
-/// or in other functions of files it does ([`mason_landing::funcs::apart`], not with a `semantic`
-/// finding), and in none that shifts every build, or its test step was skipped (nothing to go
+/// or in other functions or list entries of files it does ([`mason_landing::funcs::apart`], not
+/// with a `semantic` finding), and in none that shifts the task's build, or its test step was skipped (nothing to go
 /// stale). `Err` says why not, and the task goes through the batch path as it would under
 /// `verify = "before"`.
 fn qualifies_alone(
@@ -6452,7 +6460,10 @@ fn qualifies_alone(
             m?
         }
     };
-    if let Some(f) = moved.lines().find(|f| shifts_everything(f)) {
+    if let Some(f) = moved
+        .lines()
+        .find(|f| shifts_everything(f, &w.footprint.files))
+    {
         return Err(format!("the base moved in {f}"));
     }
     let shared: Vec<&str> = moved
@@ -6468,7 +6479,11 @@ fn qualifies_alone(
     }
     // Asked once per head and tip: it reads each shared file three times.
     let apart = git_said.apart.clone().unwrap_or_else(|| {
-        let answer = mason_landing::funcs::apart(&p.path, &mb, &tip, &w.head, &shared);
+        let lists = mason_landing::funcs::Lists {
+            lines: &cfg.resolve,
+            tables: &cfg.table_lists,
+        };
+        let answer = mason_landing::funcs::apart(&p.path, &mb, &tip, &w.head, &shared, lists);
         git_said.moved = Some(moved.clone());
         git_said.apart = Some(answer.clone());
         d.landing

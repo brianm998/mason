@@ -58,6 +58,10 @@ member_passes = "overlap"
 # batch takes a median of 72 min instead of 14, while 47 of 52 post-land runs were green and neither red
 # was traced to a landing that went alone. A real break may now have up to four landings to search.
 max_unproven = 4
+# 2026-12-31, owner (#4990): a task may still land alone when the base changed the same list file,
+# as long as no entry was changed by both: a line of the `[resolve]` `sorted_rows`, `token_lines`
+# and `generated` files, or a `[<group>.<name>]` table of the TOML files named here.
+table_lists = ["clients/features.toml"]
 # 2026-12-17, owner (#3026): stack the next batch on the one that is verifying, inside a window
 # that starts at 2, grows by one per landing and halves on a red (decision 1446). Only 3 of 168
 # batches went red in round 1 over the last 3 days (about 2%), so stacking rarely has to be
