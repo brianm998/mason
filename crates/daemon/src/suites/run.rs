@@ -6604,7 +6604,8 @@ pub(crate) fn run_over(
         .collect();
     // The file of libtest lines the cargo-workspace suite of this round wrote, once it passed.
     let cargo_log: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-    let one = |name: &String| -> Prepared {
+    // `sent`: where this run must go, when the round chose it ([`exit_node`]).
+    let one = |name: &String, sent: exit_node::Sent| -> Prepared {
         let mut notes: Vec<String> = vec![];
         let Some(suite) = def.testing.suite(name) else {
             return Prepared {
@@ -6620,9 +6621,16 @@ pub(crate) fn run_over(
             .and_then(Impact::change)
             .is_some_and(|change| change.replacements.contains_key(name));
         who.trust_base &= !who.candidate;
-        who.cover = cover.of(def, name);
+        let pinned = !matches!(sent, exit_node::Sent::AsPlaced);
+        // Sent to a node beside the cargo suite: it has no batch lease and no cargo names.
+        let on_node = matches!(sent, exit_node::Sent::Node(_));
+        who.cover = match sent {
+            exit_node::Sent::AsPlaced => cover.of(def, name),
+            exit_node::Sent::Node(c) => *c,
+            exit_node::Sent::Here => exit_node::here(cover.of(def, name)),
+        };
         // A suite that does not go to GitHub is not run under the batch's runner units.
-        if !bound_for_github(d, &p.id, crate::batch_home::batch_of(id_prefix), suite) {
+        if pinned || !bound_for_github(d, &p.id, crate::batch_home::batch_of(id_prefix), suite) {
             who.cover.release_units();
         }
         if let Some(u) = cover.builds.unbuilt(name) {
@@ -6662,13 +6670,15 @@ pub(crate) fn run_over(
         // A suite placed on GitHub queues for its own runner units, as the batch, and may move
         // to a node while it waits. One already green for this tree, or skipped, waits for none.
         let wait_from = now_ms();
-        let runners =
-            if (!who.fresh && proven(d, &tree, name)) || members.stop_running(d, name).is_some() {
-                None
-            } else {
-                let label = format!("batch {id_prefix}");
-                cover.runner_lease(d, &p.id, def, suite, members, &label, false)
-            };
+        let runners = if pinned
+            || (!who.fresh && proven(d, &tree, name))
+            || members.stop_running(d, name).is_some()
+        {
+            None
+        } else {
+            let label = format!("batch {id_prefix}");
+            cover.runner_lease(d, &p.id, def, suite, members, &label, false)
+        };
         if runners.is_some() {
             note_phase(&who, name, "wait", wait_from, now_ms(), None);
         }
@@ -6693,7 +6703,8 @@ pub(crate) fn run_over(
         let here = suites
             .iter()
             .position(|s| s == name)
-            .is_some_and(|i| !concurrent[i]);
+            .is_some_and(|i| !concurrent[i])
+            && !on_node;
         if here && is_exit_runner(suite) {
             if let Some(log) = cargo_log.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 who.env
@@ -6769,17 +6780,75 @@ pub(crate) fn run_over(
         who.cover.release_units();
     }
     let mut prepared: Vec<Option<Prepared>> = suites.iter().map(|_| None).collect();
+    // A batch's exit suite goes to a node free now, to run beside the cargo suite.
+    let beside = base_excuses
+        .then(|| {
+            exit_node::pick(
+                d,
+                &p.id,
+                def,
+                suites,
+                &concurrent,
+                &tree,
+                members,
+                cover,
+                id_prefix,
+            )
+        })
+        .flatten();
+    let one = &one;
     std::thread::scope(|sc| {
         let handles: Vec<_> = suites
             .iter()
             .enumerate()
             .filter(|(i, _)| concurrent[*i])
-            .map(|(i, name)| (i, sc.spawn(|| one(name))))
+            .map(|(i, name)| (i, sc.spawn(move || one(name, exit_node::Sent::AsPlaced))))
             .collect();
+        let beside = beside.map(|b| {
+            let exit_node::Beside { index, node, lease } = b;
+            let sent = exit_node::Sent::node(&node, lease.giver());
+            let name = &suites[index];
+            let h = sc.spawn(move || {
+                let ran = one(name, sent);
+                drop(lease);
+                d.admit();
+                ran
+            });
+            (index, node, h)
+        });
+        let on_node = beside.as_ref().map(|b| b.0);
         for (i, name) in suites.iter().enumerate() {
-            if !concurrent[i] {
-                prepared[i] = Some(one(name));
+            if !concurrent[i] && on_node != Some(i) {
+                prepared[i] = Some(one(name, exit_node::Sent::AsPlaced));
             }
+        }
+        if let Some((i, node, h)) = beside {
+            let name = &suites[i];
+            let mut ran = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            let note = match &ran.end {
+                // No result from the node: once more here, in its old place, and that run is
+                // the suite's one verdict.
+                End::Ran {
+                    res: SuiteRun::Network { line, .. },
+                    ..
+                } => {
+                    let note = format!(
+                        "{name}: node {node} gave no result ({line}); run on this Mac instead"
+                    );
+                    forget_attempts(&who, name);
+                    ran = one(name, exit_node::Sent::Here);
+                    Some(note)
+                }
+                End::Ran { .. } => Some(format!(
+                    "{name}: sent to node {node} to run beside cargo-workspace; no script was \
+                     answered by the cargo run"
+                )),
+                _ => None,
+            };
+            if let (Some(note), Some(batch)) = (note, crate::batch_home::batch_of(id_prefix)) {
+                d.landing.note_restart(&d.store, batch, &note);
+            }
+            prepared[i] = Some(ran);
         }
         for (i, h) in handles {
             prepared[i] = Some(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
