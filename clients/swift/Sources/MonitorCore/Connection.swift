@@ -77,6 +77,10 @@ public final class MonitorConnection {
         self.timing = timing
         self.makeSocket = makeSocket ?? { URLSessionSocket() }
         model.sender = { [weak self] c in self?.send(command: c) }
+        if model.attachments.transport == nil {
+            let find = UncheckedBox(value: discover)
+            model.attachments.transport = LoopbackAttachmentTransport(actor: model.identity) { find.value() }
+        }
         model.subscribe = { [weak self] in self?.sendSubscription() }
     }
 

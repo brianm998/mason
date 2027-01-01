@@ -75,6 +75,8 @@ public final class MonitorModel {
     @ObservationIgnored public private(set) var isKnownTaskCalls = 0
     @ObservationIgnored var sidebarEntriesCache: (key: SidebarEntriesKey, entries: [SidebarEntry])?
     public var home: HomeView?
+    /// The files attached to tasks, their uploads and failures.
+    public let attachments = AttachmentStore()
     /// The CPU shares, observed apart from the whole model: the CPU section watches only this.
     public let cpu = CpuModel()
     /// The disk history, observed apart from the whole model like `cpu`.
@@ -282,6 +284,8 @@ public final class MonitorModel {
     /// Only then are the answer, approve and reject buttons drawn: anyone else sees the card.
     public var isOwner = false
     public var canAct: Bool { isOwner && readOnlyReason == nil }
+    /// Files go over the local daemon's HTTP listener, so only a monitor on its machine sends them.
+    public var canAttach: Bool { canAct && !daemonIsRemote && attachments.transport != nil }
 
     // About versions (Part 15).
     /// The protocol this monitor speaks.
@@ -1360,7 +1364,10 @@ public final class MonitorModel {
         var c = Mason_V1_Command()
         c.id = "answer-steps:\(s.task)"
         c.answer = s.answer(context: context, withSteps: withSteps)
-        send(c)
+        attachments.whenIdle(task: s.task) { [weak self] in
+            self?.send(c)
+            self?.attachments.cardAnswered(task: s.task)
+        }
     }
 
     /// The owner writes in the dialog's chat: the steps session is opened now (the first time),

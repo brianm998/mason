@@ -633,6 +633,11 @@ struct TaskDetailPage: View {
                 if compact { PhoneDecisionEntry(model: model, task: r.id, card: d.card) }
                 else { DecisionCardView(model: model, task: r.id, card: d.card) }
             }
+            #if os(macOS)
+            if !loading && model.attachments.transport != nil {
+                TaskAttachmentsSection(model: model, task: r.id, state: r.state)
+            }
+            #endif
             if d.hasApproval { ApprovalView(model: model, task: r.id, approval: d.approval, project: r.project) }
             if d.hasReview, d.review.verdict == "approve", !d.hasApproval { ReviewLine(task: r.id, review: d.review) }
             if d.holds == "owner" && model.canAct {
