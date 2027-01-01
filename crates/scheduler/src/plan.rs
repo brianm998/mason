@@ -522,6 +522,7 @@ impl Blocked {
 
     /// The first resource of `n` that does not fit once earlier waiters' reservations are set
     /// aside, if any (or the machine, for the exclusive rules).
+    #[allow(clippy::too_many_arguments)]
     fn touches(
         &self,
         capacity: &BTreeMap<String, Capacity>,
