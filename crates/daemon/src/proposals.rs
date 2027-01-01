@@ -18,6 +18,7 @@ use mason_core::proposal::*;
 use mason_core::*;
 use mason_store::ProposalRow;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use toml_edit::DocumentMut;
@@ -244,14 +245,30 @@ pub fn compose_body(body: &str, evidence: &str, from: Option<TaskId>) -> String 
 /// Apply every rule and, if the proposal passes, file it. `Err` is the reason it was
 /// refused, in words the agent can act on; nothing is filed then.
 pub fn file(d: &Arc<Daemon>, f: &Filing) -> Result<Filed, String> {
-    file_as(d, f, Filer::Agent)
+    file_as(d, f, Filer::Agent, None)
+}
+
+/// [`file`] for the review's filing of a held item (task 4975): text that an outside-descended
+/// task reported stays outside, although the review's own task is not.
+pub(crate) fn file_from_held(
+    d: &Arc<Daemon>,
+    f: &Filing,
+    item: &mason_store::HeldProposal,
+) -> Result<Filed, String> {
+    let w = d.world().map_err(|e| e.to_string())?;
+    let outside = item
+        .reporters
+        .iter()
+        .map(|t| TaskId(*t))
+        .find(|t| inherited_trust(d, &w, Some(*t)) == Some(TrustSource::Outside));
+    file_as(d, f, Filer::Agent, outside)
 }
 
 /// [`file`] for a ticket the owner chose on a decision card: it is the owner's filing, so the
 /// self-task caps neither count nor hold it. The duplicate checks, the per-task and per-day
 /// proposal caps and the rollback cooldown still apply.
 pub fn file_for_owner(d: &Arc<Daemon>, f: &Filing) -> Result<Filed, String> {
-    file_as(d, f, Filer::Owner)
+    file_as(d, f, Filer::Owner, None)
 }
 
 /// How far up the filing chain [`inherited_trust`] looks.
@@ -324,10 +341,16 @@ enum Filer {
 /// must not wait out the week); it has its own `[health] health_proposals_per_week` limit.
 /// Duplicates are refused as for any filing.
 pub fn file_from_health(d: &Arc<Daemon>, f: &Filing) -> Result<Filed, String> {
-    file_as(d, f, Filer::Health)
+    file_as(d, f, Filer::Health, None)
 }
 
-fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
+/// `outside` names an outside-descended task whose text the filing repeats.
+fn file_as(
+    d: &Arc<Daemon>,
+    f: &Filing,
+    filer: Filer,
+    outside: Option<TaskId>,
+) -> Result<Filed, String> {
     let title = f.title.trim().to_string();
     if title.is_empty() || title.chars().count() > 120 {
         return Err("title must be 1 to 120 characters".into());
@@ -538,8 +561,10 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     let outside_from = if filer == Filer::Owner {
         None
     } else {
-        f.from_task
-            .filter(|_| inherited_trust(d, &w, f.from_task) == Some(TrustSource::Outside))
+        outside.or_else(|| {
+            f.from_task
+                .filter(|_| inherited_trust(d, &w, f.from_task) == Some(TrustSource::Outside))
+        })
     };
     let (mut disposition, severity_name, mut rule) = match f.estimate {
         Some((impact, cost)) => (
@@ -980,6 +1005,42 @@ pub fn held_json(d: &Arc<Daemon>) -> Vec<Value> {
                    "title": h.title, "body": h.body, "evidence": h.evidence, "reason": h.reason,
                    "count": h.count, "first_at": h.first_at, "last_at": h.last_at,
                    "reporters": h.reporters, "filed_task": h.filed_task})
+        })
+        .collect()
+}
+
+/// At most this many held items are shown to one review.
+const REVIEW_HELD: usize = 60;
+/// A held item last reported longer ago than this is not shown to the review.
+const REVIEW_HELD_MS: u64 = 14 * DAY_MS;
+
+/// How the titles of MASON's own metric findings start: the review has their facts elsewhere.
+const METRIC_TITLES: [&str; 3] = [
+    "Slower ",
+    "Agents hit the same tool error ",
+    "Revert or replace ",
+];
+
+/// Whether the review may file or drop this held item (task 4975): an unfiled defect report,
+/// made by a task's agent or a health session, of a project the review covers.
+pub(crate) fn held_defect(h: &mason_store::HeldProposal, included: &BTreeSet<String>) -> bool {
+    h.filed_task.is_none()
+        && included.contains(&h.project)
+        && (!h.reporters.is_empty() || h.source == "health")
+        && !METRIC_TITLES.iter().any(|p| h.title.starts_with(p))
+}
+
+/// The held items the review reads (`held.json`), the last reported first.
+pub(crate) fn held_for_review(d: &Daemon, included: &BTreeSet<String>, now: u64) -> Vec<Value> {
+    let mut held = d.store.held_proposals().unwrap_or_default();
+    held.retain(|h| held_defect(h, included) && now.saturating_sub(h.last_at) <= REVIEW_HELD_MS);
+    held.sort_by_key(|h| (std::cmp::Reverse(h.last_at), std::cmp::Reverse(h.id)));
+    held.iter()
+        .take(REVIEW_HELD)
+        .map(|h| {
+            json!({"number": h.id, "project": h.project, "title": h.title, "body": h.body,
+                   "evidence": h.evidence, "reporters": h.reporters, "count": h.count,
+                   "last_at": h.last_at})
         })
         .collect()
 }

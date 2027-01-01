@@ -723,3 +723,118 @@ fn the_review_prompt_has_the_seventh_part() {
     assert!(body.contains("corrections.json"), "{body}");
     assert!(body.contains("two or more tasks"));
 }
+
+/// A held report, last seen `age` ago.
+fn held(d: &Arc<Daemon>, title: &str, source: &str, by: Option<u64>, age: u64) -> u64 {
+    d.store
+        .add_held_proposal(&mason_store::HeldProposal {
+            id: 0,
+            project: "scratch".into(),
+            source: source.into(),
+            from_task: by,
+            title: title.into(),
+            body: format!("{title}. Cause and change."),
+            evidence: EVIDENCE.into(),
+            reason: "the weekly limit".into(),
+            count: 1,
+            first_at: now_ms() - age,
+            last_at: now_ms() - age,
+            reporters: vec![],
+            filed_task: None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn held_defect_reports_are_in_the_facts_and_metric_findings_are_not() {
+    let w = world();
+    let d = &w.d;
+    let older = held(d, "Alpha fallback skips the build", "agent", Some(41), HOUR);
+    let newer = held(d, "Bravo map is never pruned", "health", None, 0);
+    held(
+        d,
+        "Slower step `test`: median doubled",
+        "agent",
+        Some(41),
+        0,
+    );
+    held(
+        d,
+        "Agents hit the same tool error twice",
+        "agent",
+        Some(41),
+        0,
+    );
+    held(d, "Revert or replace the fix from #7", "agent", Some(41), 0);
+    held(d, "Charlie nobody reported", "agent", None, 0);
+    held(d, "Delta long ago", "agent", Some(41), 15 * DAY);
+    let filed = held(d, "Echo already filed", "agent", Some(41), 0);
+    d.store.set_held_filed(filed, 9, "filed").unwrap();
+
+    let task = review::file(d, now_ms()).unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    sh(wt.path(), &["init", "-q", "-b", "main"]);
+    review::write_facts(d, task, wt.path()).unwrap();
+    let facts = wt.path().join(review::FACTS_DIR);
+    let text = std::fs::read_to_string(facts.join("held.json")).unwrap();
+    let list: Vec<Value> = serde_json::from_str(&text).unwrap();
+    let numbers: Vec<&Value> = list.iter().map(|h| &h["number"]).collect();
+    assert_eq!(numbers, [&json!(newer), &json!(older)], "{text}");
+    assert_eq!(list[1]["reporters"], json!([41]));
+    assert_eq!(list[1]["count"], 1);
+    assert_eq!(list[1]["evidence"], EVIDENCE);
+    let readme = std::fs::read_to_string(facts.join("README.md")).unwrap();
+    assert!(readme.contains("held.json") && readme.contains("held_over"));
+    let body = d.world().unwrap().tasks[&task].body.clone();
+    assert!(body.contains("held.json") && body.contains("held_over"));
+}
+
+#[test]
+fn a_finding_that_names_a_held_item_marks_it_filed() {
+    let w = world();
+    let d = &w.d;
+    let id = held(d, "Alpha fallback skips the build", "agent", Some(41), 0);
+    let task = review::file(d, now_ms()).unwrap();
+    let mut f = finding("Alpha fallback skips the build", "crash");
+    f["held"] = json!(format!("#H{id}"));
+    answer(
+        d,
+        task,
+        &json!({"findings": [f], "nothing_found": nothing(&["crash"])}),
+    );
+    let filed = review::status(d)["last"]["filed"][0].as_u64().unwrap();
+    assert_eq!(state(d, TaskId(filed)), State::Proposed);
+    let item = &d.store.held_proposals().unwrap()[0];
+    assert_eq!(item.filed_task, Some(filed), "{item:?}");
+}
+
+#[test]
+fn a_held_item_the_review_finds_over_is_dropped_with_its_reason() {
+    let w = world();
+    let d = &w.d;
+    let over = held(d, "Alpha fallback skips the build", "agent", Some(41), 0);
+    let kept = held(d, "Bravo map is never pruned", "health", None, 0);
+    let metric = held(d, "Slower step `test`: median doubled", "agent", None, 0);
+    let task = review::file(d, now_ms()).unwrap();
+    answer(
+        d,
+        task,
+        &json!({"findings": [], "nothing_found": nothing(&[]), "held_over": [
+            {"held": over, "because": "fixed in 1a2b3c"},
+            {"held": metric, "because": "not one the review was shown"},
+        ]}),
+    );
+    let mut left: Vec<u64> = d
+        .store
+        .held_proposals()
+        .unwrap()
+        .iter()
+        .map(|h| h.id)
+        .collect();
+    left.sort_unstable();
+    assert_eq!(left, [kept, metric]);
+    let last = review::status(d)["last"].clone();
+    assert_eq!(last["held_over"][0]["held"], over);
+    assert_eq!(last["held_over"][0]["because"], "fixed in 1a2b3c");
+    assert_eq!(last["held_over"].as_array().unwrap().len(), 1);
+}
