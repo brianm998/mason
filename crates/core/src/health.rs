@@ -1069,6 +1069,8 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
         .slot_waits
         .iter()
         .filter(|(_, _, ms)| *ms > l.slot_wait_ms)
+        // A landed task waits for nothing, whatever still names it (s4967).
+        .filter(|(id, _, _)| !x.tasks.iter().any(|t| t.id == *id && t.state == "landed"))
         .collect();
     let cpu_listed = slow.iter().any(|(_, s, _)| is_cpu_cause(s));
     if !slow.is_empty() {
@@ -1497,6 +1499,26 @@ mod tests {
         let f = out.iter().find(|f| f.key == "overloaded:load").unwrap();
         assert_eq!(f.summary, "the machine is at 99% load");
         assert!(f.evidence.iter().any(|e| e.contains("loadavg")));
+    }
+
+    #[test]
+    fn a_landed_task_is_not_waiting_for_a_slot() {
+        let x = |state: &str| Facts {
+            tasks: vec![TaskFact {
+                id: 0,
+                state: state.into(),
+                ..Default::default()
+            }],
+            slot_waits: vec![(0, "compile".into(), 78_148 * MIN)],
+            ..Default::default()
+        };
+        let slots = |state| {
+            judge(&x(state), &l())
+                .iter()
+                .any(|f| f.key == "overloaded:slots")
+        };
+        assert!(!slots("landed"));
+        assert!(slots("developing"));
     }
 
     fn rustc(pid: u32, state: &str, elapsed_s: u64, cpu_s: u64, dir: &str) -> ProcFact {

@@ -18186,7 +18186,7 @@ impl Runner {
         let rank = mason_scheduler::Rank::new(true, 0, 0, now_ms(), 0, false);
         d.broker
             .acquire(
-                TaskId(0),
+                crate::sched::NO_TASK,
                 "interactive `mason push`",
                 rank,
                 needs,
@@ -26336,7 +26336,7 @@ fn run_for_revert(
             &crate::suites::Members::default(),
             // No members to wait for: ranked as a landing, as the suites' own slots are below.
             Some(Arc::new(crate::remote::BatchOwner {
-                task: TaskId(0),
+                task: crate::sched::NO_TASK,
                 rank: mason_scheduler::Rank::new(false, 0, 0, now_ms(), 0, false).landing(),
                 tasks: vec![],
                 runs: vec![],
@@ -26364,7 +26364,14 @@ fn run_for_revert(
             let alive = || !d.landing.draining();
             let lease = d
                 .broker
-                .acquire_beside(TaskId(0), &label, rank, needs.clone(), &alive, &mut |_| {})
+                .acquire_beside(
+                    crate::sched::NO_TASK,
+                    &label,
+                    rank,
+                    needs.clone(),
+                    &alive,
+                    &mut |_| {},
+                )
                 .map_err(|_| "an update is waiting to take over".to_string())?;
             Some(lease)
         };

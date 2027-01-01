@@ -125,7 +125,7 @@ fn hold_whole(
     };
     d.broker
         .acquire_beside(
-            TaskId(0),
+            crate::sched::NO_TASK,
             "scheduled full test",
             rank,
             needs,

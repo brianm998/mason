@@ -881,7 +881,7 @@ fn run_suites(
     };
     let cover = crate::suites::BatchCover {
         owner: Some(Arc::new(crate::remote::BatchOwner {
-            task: TaskId(0),
+            task: crate::sched::NO_TASK,
             rank,
             tasks: vec![],
             runs: vec![],
