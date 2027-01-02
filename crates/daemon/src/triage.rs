@@ -178,7 +178,8 @@ fn run(d: &Arc<Daemon>, task: TaskId, card: &Card, hash: &str, failure: bool) {
         && !capped
         && crate::errand::from_triage(d, &session.c, card, hash)
     {
-        return record(d, task, card, ESCALATED, "", &reasoning, false);
+        // The errand wrote its own row: this one was neither answered nor escalated by triage.
+        return;
     }
     if verdict["verdict"] != "answer" {
         let joined = verdict["same_as"]
