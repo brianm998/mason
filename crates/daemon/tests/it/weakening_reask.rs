@@ -67,3 +67,62 @@ fn a_weakening_question_after_a_further_commit_reaches_the_owner() {
     }
     assert_eq!(task_of(&d, t).state, State::NeedsAttention);
 }
+
+/// #5060: the waiver follows its findings. A further commit that removes nothing more is
+/// neither asked about again nor held for the owner at the gate.
+#[test]
+fn a_further_commit_with_no_new_removal_does_not_ask_again() {
+    let commit = "git -c user.name=t -c user.email=t@t commit -qam";
+    let drop_one = format!("grep -v second tests/sum.rs > t && mv t tests/sum.rs && {commit} drop");
+    let script = json!({"steps": {"explore": [explore_turn()], "develop": [
+        [{"sh": drop_one}, ask()],
+        [{"sh": TASK_SCRIPT_COMMIT}, ask()],
+        [{"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}]
+    ]}});
+    let s = Scratch::new("test -f hello.txt", script);
+    // The clone sits on another branch: the test the task will cut goes into the base.
+    sh(&s.repo, &["checkout", "-q", "main"]);
+    std::fs::create_dir_all(s.repo.join("tests")).unwrap();
+    std::fs::write(
+        s.repo.join("tests/sum.rs"),
+        "#[test]\nfn sum() {\n    assert_eq!(1 + 1, 2); // first\n    assert_eq!(2 + 2, 4); // second\n}\n",
+    )
+    .unwrap();
+    sh(&s.repo, &["add", "tests"]);
+    sh(&s.repo, &["commit", "-qm", "a test"]);
+    sh(&s.repo, &["push", "-q", "origin", "main"]);
+    sh(&s.repo, &["checkout", "-q", "-"]);
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "[self]\nholds = \"owner\"\nreview = \"owner\"\n",
+    );
+    let d = s.start_with(|c| {
+        c.owner_names = vec!["brian".to_string()];
+        c.reload_interval = Duration::from_millis(100);
+    });
+    let t = file_task_as(
+        &d,
+        "Weakens",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
+    wait_state(&d, t, State::NeedsAttention, 60);
+    let (_, h) = attention::card_of(&d, &task_of(&d, t)).unwrap();
+    attention::answer(&d, t, "1", &h, "brian").unwrap();
+    assert!(d.store.hold(t.0).unwrap().is_some(), "no waiver recorded");
+    // Nobody approves anything more: it lands only if the waiver followed the new commit.
+    wait_state(&d, t, State::Landed, 150);
+    let w = d.world().unwrap();
+    let asked: Vec<_> = w.decisions.values().filter(|x| x.task == t).collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked.iter().any(|x| x
+            .answer
+            .as_deref()
+            .is_some_and(|a| a.starts_with(attention::ACK_PREFIX))),
+        "{asked:?}"
+    );
+}

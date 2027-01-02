@@ -78,6 +78,8 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
             get(overrides_list).post(overrides_add),
         )
         .route("/projects/{name}/overrides/remove", post(overrides_remove))
+        .route("/projects/{name}/facts", get(facts_list))
+        .route("/projects/{name}/facts/remove", post(facts_remove))
         .route("/projects/{name}/ssh-keys", get(ssh_keys_list))
         .route("/projects/{name}/ssh-key", post(ssh_key_choose))
         .route("/projects/{name}/ssh-remote", post(ssh_remote_use))
@@ -851,6 +853,50 @@ async fn overrides_remove(
         .map_err(pool_err)?
         .map_err(store_err)?;
     Ok(Json(json!({"removed": n})))
+}
+
+/// What the owner has told a project, newest first (#5060).
+async fn facts_list(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    project_of(&d, &name)?;
+    let d2 = d.clone();
+    let rows = d
+        .pool
+        .run(move || d2.store.facts(&name))
+        .await
+        .map_err(pool_err)?
+        .map_err(store_err)?;
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|f| {
+            json!({"id": f.id, "text": f.text, "question": f.question, "who": f.who, "at_ms": f.at_ms})
+        })
+        .collect();
+    Ok(Json(json!({"facts": rows})))
+}
+
+/// Forget one of a project's facts (owner only).
+async fn facts_remove(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "remove a project fact")?;
+    project_of(&d, &name)?;
+    let id = b["id"]
+        .as_u64()
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "id is a fact's number"))?;
+    let d2 = d.clone();
+    let removed = d
+        .pool
+        .run(move || d2.store.remove_fact(&name, id))
+        .await
+        .map_err(pool_err)?
+        .map_err(store_err)?;
+    if !removed {
+        return Err(fail(StatusCode::NOT_FOUND, format!("no fact #{id}")));
+    }
+    Ok(Json(json!({"removed": id})))
 }
 
 /// The keys that could be used for the project's remote (owner only).

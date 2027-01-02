@@ -2746,6 +2746,8 @@ async fn answer_task(
         ),
     };
     let cancel_wait = b["cancel_wait"].as_bool().unwrap_or(false);
+    // "Remember for this project": keep the answer as a project fact (#5060).
+    let remember = b["remember"].as_bool().unwrap_or(false);
     if after.is_some() && cancel_wait {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -2777,7 +2779,11 @@ async fn answer_task(
                     blocker,
                 );
             }
-            crate::attention::answer_with_steps(
+            let asked = remember
+                .then(|| d2.world().ok()?.tasks.get(&TaskId(id)).cloned())
+                .flatten()
+                .and_then(|t| crate::attention::card_of(&d2, &t));
+            let said = crate::attention::answer_with_steps(
                 &d2,
                 TaskId(id),
                 &answer,
@@ -2785,7 +2791,12 @@ async fn answer_task(
                 &who,
                 context,
                 steps_run.as_ref(),
-            )
+            )?;
+            if let Some((card, hash)) = asked {
+                let task = TaskId(id);
+                crate::questiononce::capture(&d2, task, &card, &hash, &answer, context, &who, true);
+            }
+            Ok(said)
         })
         .await
         .map_err(pool_err)?;
