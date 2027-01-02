@@ -22,6 +22,9 @@ const STOP_KEPT_MS: u64 = 7 * 24 * 3_600_000;
 /// The wait class of a held task.
 pub const WAIT_CLASS: &str = "suite-problem";
 
+/// The reason a task that failed for a machine problem is recorded as retried with.
+pub const RETRY_REASON: &str = "suite problem: retried to wait for the suite's machine problem";
+
 static LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,8 +314,14 @@ pub fn retry_failed(d: &Arc<Daemon>, task: u64, step: &str, kind: Kind) {
         auto: true,
         ..Default::default()
     };
-    if let Err((_, why)) = crate::http::retry_task(d, task, ask) {
-        tracing::warn!(task, why = %why.0, "a task of a machine problem could not be retried");
+    let at = d.clock.stamp();
+    match crate::http::retry_task(d, task, ask) {
+        Ok(_) => {
+            let _ = d.store.record_auto_retry(task, at, RETRY_REASON);
+        }
+        Err((_, why)) => {
+            tracing::warn!(task, why = %why.0, "a task of a machine problem could not be retried");
+        }
     }
 }
 

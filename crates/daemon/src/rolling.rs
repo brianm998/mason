@@ -655,7 +655,6 @@ fn file_reds(
         sha: tip,
         base: &p.base,
         schedule,
-        rerun: true,
     };
     let mut filed = vec![];
     for c in group(&failures) {
