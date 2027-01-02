@@ -77,6 +77,7 @@ pub fn get_project_as(
     let cat = crate::projsettings::catalogue(d, name, caller, &v)?;
     v["catalogue"] = cat;
     v["test_groups"] = crate::test_groups::to_json(d, name);
+    v["runs_alone"] = crate::runs_alone::to_json(d, name);
     if let Some(pid) = d.project_id_by_name(name) {
         if let Ok(w) = d.world() {
             let (cap, taking, held) = d.in_flight_counts(&w, pid);

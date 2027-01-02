@@ -10657,7 +10657,7 @@ impl Runner {
                         {
                             self.say(&format!(
                                 "batch #{batch_id}: {suite} {test} is flaky: {}",
-                                task.map_or("no fix task could be filed".to_string(), |t| {
+                                task.map_or("recorded; no task filed".to_string(), |t| {
                                     format!("fix task #{}", t.0)
                                 })
                             ));

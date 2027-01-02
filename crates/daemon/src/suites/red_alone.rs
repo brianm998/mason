@@ -136,6 +136,13 @@ pub(crate) fn sift(d: &Arc<Daemon>, red: &Red) -> Sifted {
                     match answer {
                         Answer::Passed => fresh.push(test),
                         Answer::Failed => {
+                            crate::runs_alone::note_failed_alone(
+                                &d.store,
+                                &p.id,
+                                &suite_name,
+                                &test,
+                                now_ms(),
+                            );
                             STOOD
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())

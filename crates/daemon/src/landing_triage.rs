@@ -178,8 +178,9 @@ pub fn triage(
 }
 
 /// Record each flaky test (for `task`, a member of the batch), let the quarantine rules look at
-/// it, and file one fix task per test: a test whose task is open is not filed again, however
-/// many batches saw it flake. Returns the task each test went to.
+/// it, and file one fix task per test that also failed when run alone (decision 4786): a test
+/// that only passes alone is recorded and nothing is filed. A test whose task is open is not
+/// filed again, however many batches saw it flake. Returns the task each test went to.
 pub fn file_flaky(
     d: &Arc<Daemon>,
     project: ProjectId,
@@ -201,14 +202,24 @@ pub fn file_flaky(
         }
         crate::autoquarantine::consider(d, project, suite, tests);
         for test in tests {
-            let filed = file_once(d, project, suite, test);
+            let name = d.project(project).map(|p| p.id.clone()).unwrap_or_default();
+            let fails_alone =
+                crate::runs_alone::failed_alone(&d.store, &name, suite, test, now_ms());
+            let filed = file_once(d, project, suite, test, fails_alone);
             out.push((suite.clone(), test.clone(), filed));
         }
     }
     out
 }
 
-fn file_once(d: &Arc<Daemon>, project: ProjectId, suite: &str, test: &str) -> Option<TaskId> {
+/// The open task for this test, or a new one when it `fails_alone`.
+fn file_once(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    suite: &str,
+    test: &str,
+    fails_alone: bool,
+) -> Option<TaskId> {
     let title = crate::autoquarantine::title(suite, test);
     if let Ok(w) = d.world() {
         let mut open: Vec<TaskId> = w
@@ -222,9 +233,12 @@ fn file_once(d: &Arc<Daemon>, project: ProjectId, suite: &str, test: &str) -> Op
             return Some(*t);
         }
     }
+    if !fails_alone {
+        return None;
+    }
     let body = format!(
         "`{test}` of suite `{suite}` failed in a landing batch's verify run and passed when rerun \
-         alone, so the batch was not held for it. Find why it flakes (a race, a fixed sleep, a \
+         alone, so the batch was not held for it; it has also failed when run alone. Find why it flakes (a race, a fixed sleep, a \
          timeout too tight for a busy machine, state shared between tests) and fix it; a retry \
          or a longer timeout alone is not a fix.\n\nFiled by landing's red triage."
     );

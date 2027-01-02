@@ -2,6 +2,9 @@
 
 //! Quarantining repeat flakes by itself (s253, decision 0248).
 //!
+//! A test of a cargo suite that can run one test alone is not quarantined: it goes on the
+//! runs-alone list ([`crate::runs_alone`], decision 4786). What follows is for every other test.
+//!
 //! A test with flaky records from three or more distinct tasks within seven days, that is not
 //! quarantined and that its suite has been seen to pass, is quarantined for 14 days (owner
 //! `mason`, reason `auto: flaky in N tasks since <date>`), and one task, "flaky: <suite> <test>",
@@ -807,7 +810,15 @@ pub fn consider_at(
         .own_flaky_since(now.saturating_sub(WINDOW_DAYS * DAY_MS))
         .unwrap_or_default();
     let active = d.store.quarantined(now).unwrap_or_default();
+    let project_name = d.project(project).map(|p| p.id.clone()).unwrap_or_default();
+    let suite = d.current_def(project).testing.suite(scope).cloned();
+    let listed = crate::runs_alone::listed(&d.store, &project_name, scope);
     for (i, test) in tests.iter().enumerate() {
+        // On the runs-alone list already: it flaked again, so its passes start over.
+        if listed.contains(test) {
+            crate::runs_alone::add(&d.store, &project_name, scope, test, now);
+            continue;
+        }
         let prior = fixes.get(i).map(Vec::as_slice).unwrap_or(&[]);
         let active_one = active.iter().find(|q| q.0 == scope && &q.1 == test);
         // On probation after a canceled fix: only flakes after the cancel count against it.
@@ -863,6 +874,16 @@ pub fn consider_at(
         // A name no run of the suite has ever passed is a parser's mistake, not a test.
         if !d.store.seen_passing(scope, test).unwrap_or(false) {
             tracing::info!(%scope, %test, "flaky in {count} tasks, but never seen passing: not quarantined");
+            continue;
+        }
+        // Each sighting is a red that passed when run again by name: in a cargo suite it runs
+        // alone from now on instead, still deciding the run (decision 4786).
+        if suite
+            .as_ref()
+            .is_some_and(|s| crate::runs_alone::can_run_alone(s, test))
+        {
+            crate::runs_alone::add(&d.store, &project_name, scope, test, now);
+            tracing::info!(%scope, %test, "flaky in {count} tasks: runs alone from now on");
             continue;
         }
         let q = Quarantine {

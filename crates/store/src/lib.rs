@@ -6163,6 +6163,27 @@ impl Store {
     }
 
     /// `(suite, test, commit, at_ms)` of every flake at the base since `since_ms`.
+    /// The flaky sightings of a project's tests since `since_ms`, those of a task's own change
+    /// apart: `(suite, test, rows)`, most first.
+    pub fn flaky_sightings_since(
+        &self,
+        project: &str,
+        since_ms: u64,
+    ) -> Result<Vec<(String, String, u64)>, StoreError> {
+        let project = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT suite, test, COUNT(*) AS n FROM flaky \
+                 WHERE project = ?1 AND at >= ?2 AND own = 0 \
+                 GROUP BY suite, test ORDER BY n DESC, suite, test",
+            )?;
+            let rows = st.query_map(params![project, since_ms as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
     pub fn base_flaky_since(
         &self,
         since_ms: u64,

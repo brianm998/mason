@@ -3,7 +3,7 @@
 //! #3554: a red verify run is triaged before the batch is called red. A test that passes when
 //! rerun alone is flaky, a test in the known-red ledger is red at the base: neither makes the
 //! batch red. Only a red that reproduced and is not known at the base finds the cause. A flaky
-//! test files one fix task, however many batches see it.
+//! test that also fails alone files one fix task, however many batches see it.
 
 use crate::support;
 use mason_daemon::knownred::Known;
@@ -115,6 +115,9 @@ fn a_flaky_test_files_one_fix_task_not_one_per_batch() {
     let d = s.start();
     let pid = d.project_id_by_name("scratch").unwrap();
     let flaky = named(&[("unit", &["a::b"])]);
+    // Only a test that also failed when run alone gets a task (decision 4786).
+    let now = mason_daemon::daemon::now_ms();
+    mason_daemon::runs_alone::note_failed_alone(&d.store, "scratch", "unit", "a::b", now);
     let first = file_flaky(&d, pid, 1, &flaky);
     let second = file_flaky(&d, pid, 2, &flaky);
     assert_eq!(first.len(), 1);

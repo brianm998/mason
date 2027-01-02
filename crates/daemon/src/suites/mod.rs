@@ -1475,10 +1475,26 @@ fn run_suite_credited(
             std::thread::sleep(d.cfg.env_retry);
             continue;
         }
+        // The tests on the runs-alone list run one at a time after the parallel pass (decision
+        // 4786). The nightly run keeps them in the parallel pass: its passes take them off.
+        let nightly = who.task.is_none() && who.id_prefix.starts_with("full-");
+        let alone = (!nightly)
+            .then(|| crate::runs_alone::listed(&d.store, &who.project, &suite.name))
+            .and_then(|tests| {
+                let mut s = suite.clone();
+                if let Some(c) = &skipped_cmd {
+                    s.command.clone_from(c);
+                }
+                crate::runs_alone::alone_suite(&s, &tests)
+            });
         let run_cmd = crate::jobs::pty_wrap(
             suite.pty,
             &lifecycle::with_device(
-                skipped_cmd.as_deref().unwrap_or(&suite.command),
+                alone
+                    .as_ref()
+                    .map(|s| s.command.as_str())
+                    .or(skipped_cmd.as_deref())
+                    .unwrap_or(&suite.command),
                 dev_id(dev.as_ref()),
             ),
         );
@@ -1543,7 +1559,13 @@ fn run_suite_credited(
             )
         });
         // A whole-suite run with no skips can go on after a lost host from what finished (#621).
-        let resume = if skipped_cmd.is_none() && suite.results_file.is_none() && !suite.pty {
+        // A run with a second pass cannot go on from its finished executables: theirs may be
+        // still to run.
+        let resume = if skipped_cmd.is_none()
+            && alone.is_none()
+            && suite.results_file.is_none()
+            && !suite.pty
+        {
             crate::resume::template(suite)
         } else {
             None
@@ -1561,7 +1583,7 @@ fn run_suite_credited(
             &who.log_dir,
             check,
             who.run(),
-            Some(suite),
+            Some(alone.as_ref().unwrap_or(suite)),
             who.thresholds(),
             run_env.clone(),
             resume.as_deref(),
@@ -1937,6 +1959,14 @@ fn run_suite_credited(
                         &j.results.names(),
                         now_ms(),
                     );
+                    if nightly {
+                        crate::runs_alone::count_passes(
+                            &d.store,
+                            &who.project,
+                            &suite.name,
+                            &j.results.names(),
+                        );
+                    }
                 }
                 // Each target this run built and ran is green on its input key (s707).
                 if let Some(plan) = who.reuse.as_ref() {
