@@ -544,6 +544,83 @@ pub(crate) fn failure_places(text: &str) -> BTreeSet<Place> {
     out
 }
 
+/// A source line a CI warning gate rejected, and what it says of it.
+pub(crate) type Warned = (Place, String);
+
+/// The lines a CI job's warning gate lists under `N new compiler warning(s) ... Fix them:`,
+/// each indented as `path:line: message`. `None` when there is no such list, when it does not
+/// hold the `N` warnings it counts, or when the log also shows a failed test, a compile error
+/// or a panic: then the warnings are not all that is wrong with the job.
+pub(crate) fn warned_lines(log: &str) -> Option<BTreeSet<Warned>> {
+    let text = unmarked(log);
+    let failed = text.lines().any(|l| {
+        l.contains("panicked at ")
+            || l.contains(": error:")
+            || l.starts_with("error[")
+            || l.contains("could not compile")
+            || l.starts_with("e: ")
+            || l.trim_end().ends_with(" FAILED")
+            || l.contains("test result: FAILED")
+    });
+    if failed || !ci_names(log).is_empty() {
+        return None;
+    }
+    let item = Regex::new(r"^\s+([^:]+\.[A-Za-z]+):(\d+):(?:\d+:)?\s+(.+)$").ok()?;
+    let mut out = BTreeSet::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some((before, _)) = line.split_once(" new compiler warning") else {
+            continue;
+        };
+        if !line.trim_end().ends_with("Fix them:") {
+            continue;
+        }
+        let count: usize = before.split_whitespace().last()?.parse().ok()?;
+        let listed: Vec<Warned> = lines
+            .by_ref()
+            .map_while(|l| {
+                let c = item.captures(l)?;
+                let place = (c[1].replace('\\', "/"), c[2].parse().ok()?);
+                Some((place, c[3].trim_end().to_string()))
+            })
+            .collect();
+        if listed.len() != count {
+            return None;
+        }
+        out.extend(listed);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether the tree's file `long` is the one a log names as `short`, or the other way round.
+fn ends(long: &str, short: &str) -> bool {
+    long.strip_suffix(short)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
+}
+
+/// Who wrote each warned line: the member, and its lines as `path:line: message`. `None`
+/// unless every line is in exactly one file of `tree` and one member's (`line_owner`), for a
+/// warning nobody here wrote is nobody's to fix.
+pub(crate) fn warned_owners(
+    warned: &BTreeSet<Warned>,
+    tree: &[String],
+    line_owner: &dyn Fn(&str, u32) -> Option<u64>,
+) -> Option<BTreeMap<u64, Vec<String>>> {
+    let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for ((named, line), message) in warned {
+        let named = named.trim_start_matches("./");
+        let mut files = tree.iter().filter(|f| ends(f, named) || ends(named, f));
+        let (Some(file), None) = (files.next(), files.next()) else {
+            return None;
+        };
+        let id = line_owner(file, *line)?;
+        out.entry(id)
+            .or_default()
+            .push(format!("{file}:{line}: {message}"));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// The one member a red's places point at.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Pointed {
@@ -563,10 +640,6 @@ pub(crate) fn suspect_by_place(
     members: &[(u64, BTreeSet<String>)],
     line_owner: &dyn Fn(&str, u32) -> Option<u64>,
 ) -> Option<Pointed> {
-    let ends = |long: &str, short: &str| {
-        long.strip_suffix(short)
-            .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
-    };
     let mut by_line: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
     let mut by_file: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
     for (named, line) in places {
@@ -676,6 +749,58 @@ mod tests {
 
     fn swift_red(name: &str) -> BTreeMap<String, Vec<String>> {
         BTreeMap::from([("Linux".to_string(), vec![name.to_string()])])
+    }
+
+    const WARNED: &str = "2027-01-01T10:00:00.0Z building Other.swift:3: fine\n\
+        2027-01-01T10:00:01.0Z 2 new compiler warning(s) in star's code. Fix them:\n\
+        2027-01-01T10:00:01.1Z   Core/Sources/Read.swift:61: no 'async' operations occur\n\
+        2027-01-01T10:00:01.2Z   Core/Sources/Write.swift:7: variable was never used\n\
+        2027-01-01T10:00:01.3Z ##[error]Process completed with exit code 1.\n";
+
+    #[test]
+    fn a_warning_gate_lists_only_the_lines_under_its_header() {
+        let warned = warned_lines(WARNED).unwrap();
+        let places: Vec<Place> = warned.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(
+            places,
+            [
+                ("Core/Sources/Read.swift".to_string(), 61),
+                ("Core/Sources/Write.swift".to_string(), 7)
+            ]
+        );
+        assert_eq!(warned_lines("Other.swift:3: no header"), None);
+        // Fewer lines than it counts: a list cut short proves nothing of the rest.
+        assert_eq!(warned_lines(&WARNED.replace("2 new", "3 new")), None);
+    }
+
+    #[test]
+    fn a_job_that_failed_another_way_has_no_warned_lines() {
+        for more in [
+            "thread 'x' panicked at src/a.rs:1:1:",
+            "a.swift:1:2: error: cannot find 'x' in scope",
+            "error[E0425]: cannot find value",
+            "error: could not compile `x`",
+            "test tests::one ... FAILED",
+            "PrivateFilesTest > opens() FAILED",
+        ] {
+            assert_eq!(warned_lines(&format!("{WARNED}{more}\n")), None, "{more}");
+        }
+    }
+
+    #[test]
+    fn a_warning_is_blamed_only_when_every_line_has_one_owner() {
+        let warned = warned_lines(WARNED).unwrap();
+        let tree = ["Core/Sources/Read.swift", "Core/Sources/Write.swift"].map(String::from);
+        let all = warned_owners(&warned, &tree, &|_, _| Some(4)).unwrap();
+        assert_eq!(all.keys().copied().collect::<Vec<_>>(), [4]);
+        assert_eq!(
+            all[&4][0],
+            "Core/Sources/Read.swift:61: no 'async' operations occur"
+        );
+        // One line nobody wrote, or a file the tree does not have.
+        let some = |file: &str, _: u32| file.ends_with("Read.swift").then_some(4);
+        assert_eq!(warned_owners(&warned, &tree, &some), None);
+        assert_eq!(warned_owners(&warned, &tree[..1], &|_, _| Some(4)), None);
     }
 
     #[test]

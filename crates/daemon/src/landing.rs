@@ -8388,6 +8388,8 @@ struct Evidence {
     ci_red_tests: Mutex<BTreeMap<String, Vec<String>>>,
     /// The source lines the failures in those logs point at ([`crate::blame_author`]).
     ci_red_places: Mutex<BTreeSet<crate::blame_author::Place>>,
+    /// The red jobs whose logs show nothing wrong but the lines a warning gate lists.
+    ci_warned: Mutex<WarnedJobs>,
     /// The split runs of this round's searches, for the proof at the cause cap.
     cause_runs: Mutex<Vec<CauseRun>>,
     /// Set by the last CI verdict when it was red and every failed job looked like infrastructure.
@@ -12124,7 +12126,31 @@ impl Runner {
                                         continue;
                                     }
                                     let Some(named) = named_failures(&vr) else {
-                                        continue;
+                                        // No test is named: a warning gate's red is its lines'.
+                                        let Some(authors) =
+                                            self.warned_authors(&vr, &active, &int_wt, &asm)
+                                        else {
+                                            continue;
+                                        };
+                                        let blamed: Vec<u64> = authors.keys().copied().collect();
+                                        self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
+                                        let n = parked.len();
+                                        for p in &mut parked[n - blamed.len()..] {
+                                            let lines = authors[&p.task].join("\n");
+                                            p.reason = format!(
+                                                "red in batch #{batch_id}: new compiler warning(s) on its own lines: {lines}"
+                                            );
+                                            p.feedback.push_str(&format!(
+                                                "\n\nWhy you: a CI warning gate is red on line(s) your change wrote, so the batch was not split to find you:\n{lines}"
+                                            ));
+                                        }
+                                        note = format!(
+                                            "{} blamed by authorship of the warned line(s); no split run was needed",
+                                            names(blamed.iter())
+                                        );
+                                        self.say(&format!("batch #{batch_id}: {note}"));
+                                        split_note = note.clone();
+                                        continue 'outer;
                                     };
                                     let mut by_author = self.blame_by_author(
                                         &named,
@@ -17154,6 +17180,11 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.ev
+            .ci_warned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self
             .ev
@@ -21128,6 +21159,7 @@ impl Runner {
             .filter_map(|j| j.log.as_deref())
             .flat_map(|l| crate::blame_author::failure_places(&strip_ansi(l)))
             .collect();
+        *self.ev.ci_warned.lock().unwrap_or_else(|e| e.into_inner()) = ci_warned_jobs(jobs);
         let mut notes = vec![];
         let logged: Vec<_> = jobs.iter().filter(|j| j.log.is_some()).collect();
         let each = (60 / logged.len().max(1)).max(10);
@@ -21708,6 +21740,7 @@ impl Runner {
             ci_red_jobs,
             ci_red_pages,
             ci_red_places,
+            ci_warned,
             ci_unproven,
             ci_infra,
             lint_files,
@@ -22926,30 +22959,35 @@ impl Runner {
         };
         let tree = lines(&["ls-tree", "-r", "--name-only", &asm.head])?;
         let mut members = vec![];
-        let mut commits: Vec<(u64, BTreeSet<String>)> = vec![];
         for t in active {
             let three = format!("{}...{}", asm.base_tip, t.head);
-            let two = format!("{}..{}", asm.base_tip, t.head);
             let files = lines(&["diff", "--name-only", "--no-renames", &three])?;
             members.push((t.id, files.into_iter().collect()));
-            commits.push((t.id, lines(&["rev-list", &two])?.into_iter().collect()));
         }
-        let line_owner = |file: &str, line: u32| -> Option<u64> {
-            let range = format!("{line},{line}");
-            let args = ["blame", "--porcelain", "-L", &range, &asm.head, "--", file];
-            let out = lines(&args)?;
-            let commit = out.first()?.split(' ').next()?.to_string();
-            let of: Vec<u64> = commits
-                .iter()
-                .filter(|(_, c)| c.contains(&commit))
-                .map(|(id, _)| *id)
-                .collect();
-            match of[..] {
-                [id] => Some(id),
-                _ => None,
-            }
-        };
+        let line_owner = line_owners(active, wt, asm)?;
         crate::blame_author::suspect_by_place(places, &tree, &members, &line_owner)
+    }
+
+    /// The members that wrote the lines the warning gates of `vr`'s red jobs list, each with
+    /// its lines. `None` unless every red suite is such a job and every line a member's.
+    fn warned_authors(
+        &self,
+        vr: &crate::suites::OverRun,
+        active: &[BatchTask],
+        wt: &Path,
+        asm: &Assembled,
+    ) -> Option<BTreeMap<u64, Vec<String>>> {
+        let mut warned = BTreeSet::new();
+        {
+            let jobs = self.ev.ci_warned.lock().unwrap_or_else(|e| e.into_inner());
+            for suite in &vr.failed {
+                warned.extend(jobs.get(suite)?.clone()?);
+            }
+        }
+        let tree = git::run(wt, &["ls-tree", "-r", "--name-only", &asm.head]).ok()?;
+        let tree: Vec<String> = tree.lines().map(str::to_string).collect();
+        let line_owner = line_owners(active, wt, asm)?;
+        crate::blame_author::warned_owners(&warned, &tree, &line_owner)
     }
 
     /// Is the red of CI jobs alone? Then the jobs decide a probe, and nothing local runs.
@@ -28045,6 +28083,35 @@ fn not_verified_state(why: &str) -> (CiState, Vec<mason_adapter_api::service::Ci
 
 /// The failing tests each red job's log names, under both names a verdict may give the job. A
 /// job judged infrastructure names none.
+/// The member of `active` whose own commits wrote a line of the assembled tree, by `git blame`.
+fn line_owners<'a>(
+    active: &[BatchTask],
+    wt: &'a Path,
+    asm: &'a Assembled,
+) -> Option<impl Fn(&str, u32) -> Option<u64> + 'a> {
+    let mut commits: Vec<(u64, BTreeSet<String>)> = vec![];
+    for t in active {
+        let two = format!("{}..{}", asm.base_tip, t.head);
+        let out = git::run(wt, &["rev-list", &two]).ok()?;
+        commits.push((t.id, out.lines().map(str::to_string).collect()));
+    }
+    Some(move |file: &str, line: u32| {
+        let range = format!("{line},{line}");
+        let args = ["blame", "--porcelain", "-L", &range, &asm.head, "--", file];
+        let out = git::run(wt, &args).ok()?;
+        let commit = out.split_whitespace().next()?;
+        let of: Vec<u64> = commits
+            .iter()
+            .filter(|(_, c)| c.contains(commit))
+            .map(|(id, _)| *id)
+            .collect();
+        match of[..] {
+            [id] => Some(id),
+            _ => None,
+        }
+    })
+}
+
 fn ci_failing_tests(
     jobs: &[mason_adapter_api::service::JobFailure],
 ) -> BTreeMap<String, Vec<String>> {
@@ -28060,6 +28127,30 @@ fn ci_failing_tests(
             mine.extend(names.iter().cloned());
             mine.sort();
             mine.dedup();
+        }
+    }
+    out
+}
+
+/// What a warning gate listed in each red job, by the names the job goes by in `failed`; `None`
+/// for a job that is red in any other way.
+type WarnedJobs = BTreeMap<String, Option<BTreeSet<crate::blame_author::Warned>>>;
+
+fn ci_warned_jobs(jobs: &[mason_adapter_api::service::JobFailure]) -> WarnedJobs {
+    let mut out = WarnedJobs::new();
+    for j in jobs {
+        let warned = j
+            .log
+            .as_deref()
+            .filter(|_| j.infra.is_none())
+            .and_then(|l| crate::blame_author::warned_lines(&strip_ansi(l)));
+        for key in [j.job.clone(), format!("{}/{}", j.workflow, j.job)] {
+            // Two jobs of one name: both have to be warnings alone.
+            let mine = out.entry(key).or_insert_with(|| Some(BTreeSet::new()));
+            match (mine.as_mut(), &warned) {
+                (Some(m), Some(w)) => m.extend(w.iter().cloned()),
+                _ => *mine = None,
+            }
         }
     }
     out
