@@ -386,7 +386,7 @@ pub struct PrStatus {
 
 /// A failed CI job and, when the adapter judged it, why it looks like infrastructure
 /// (`None`: a real failure of the change).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobFailure {
     pub workflow: String,
     pub job: String,
@@ -395,6 +395,12 @@ pub struct JobFailure {
     pub log: Option<String>,
     /// Where to read the job on the host (the check's `details_url`), when it has a page.
     pub url: Option<String>,
+    /// The failing tests the adapter read from the whole log, which `log` is only the end of.
+    /// Empty when it names none or nothing reads them.
+    pub names: Vec<String>,
+    /// MASON cancelled the job's run: it says nothing about the change, and is no fault of the
+    /// runner's.
+    pub by_mason: bool,
 }
 
 pub trait GitHostAdapter: Send + Sync {
@@ -798,6 +804,7 @@ pub trait BuildSystemAdapter: Send + Sync {
                             infra: None,
                             log: None,
                             url: None,
+                            ..Default::default()
                         })
                         .collect()
                 } else {

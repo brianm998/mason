@@ -443,7 +443,8 @@ fn compile_errors(output: &str) -> Vec<&str> {
 /// What a red's output says went wrong, for [`Red::error`]: every compiler error line of a
 /// compile failure, one per line, else the first failing line that [`telling`] accepts and that
 /// is this red's own: it names one of the red's tests, or stands in a red script's part of a
-/// runner's output. A run's other failures are other causes. Empty when nothing tells.
+/// runner's output. Where no line names a test, the first compile error or failing line of the
+/// red's part. Empty when nothing tells.
 pub(crate) fn error_of(red: &Red) -> String {
     let scripts = scripts_of(red);
     let part = script_part(red.output, &scripts);
@@ -460,9 +461,21 @@ pub(crate) fn error_of(red: &Red) -> String {
         let told: Vec<&str> = lines.into_iter().filter(|l| telling(l).is_some()).collect();
         return told.join("\n");
     }
-    failing_lines(&part)
+    let failing = failing_lines(&part);
+    let tells = |l: &&str| !l.starts_with("FAIL ") && telling(l).is_some();
+    failing
         .lines()
-        .find(|l| !l.starts_with("FAIL ") && own(l) && telling(l).is_some())
+        .filter(tells)
+        .find(|l| own(l))
+        // No line names a red test: the part's first compile error (Kotlin's `e: ` lines say
+        // neither "error" nor "fail"), else its first failing line.
+        .or_else(|| {
+            part.lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("e: "))
+                .find(tells)
+        })
+        .or_else(|| failing.lines().find(tells))
         .unwrap_or("")
         .to_string()
 }
@@ -1145,7 +1158,7 @@ pub fn closed_by(d: &Daemon, pid: ProjectId, task: u64, commit: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bare, failing_lines, script_part, telling};
+    use super::{bare, error_of, failing_lines, script_part, telling, Red};
 
     /// The tail of #4750: the `panicked` line is cut off, and the name stands alone under
     /// `failures:`, behind the runner's `|`.
@@ -1173,6 +1186,25 @@ mod tests {
         );
         assert_eq!(script_part(&two, &["s7"]), "    | error: mine");
         assert_eq!(script_part(&two, &["s9"]), "    | error: theirs");
+    }
+
+    #[test]
+    fn a_red_whose_names_no_line_mentions_still_has_an_error() {
+        let error = |output: &str| {
+            let mut red = Red::new(mason_core::ProjectId(1), "ci", "");
+            red.names = vec!["ExportTest.defaultNames".into()];
+            red.output = output;
+            error_of(&red)
+        };
+        assert_eq!(
+            error("FAIL s7\n> Task :app:compileKotlin FAILED\ne: ExportTest.kt:708:5 Unresolved reference: x"),
+            "e: ExportTest.kt:708:5 Unresolved reference: x"
+        );
+        assert_eq!(
+            error("FAIL s7 took too long\nerror: disk quota exceeded here"),
+            "error: disk quota exceeded here"
+        );
+        assert_eq!(error("FAIL s7 took too long\nall fine"), "");
     }
 
     #[test]

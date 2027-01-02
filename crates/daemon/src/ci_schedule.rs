@@ -1559,7 +1559,13 @@ fn check(host: &dyn Host, f: &mut Follow, outdated: bool) -> Result<Checked, Str
                 .filter(|c| *c == "failure")
                 .and_then(|_| host.log_tail(j.id));
             Failed {
-                infra: mason_adapters::ci_infra::judge(&conclusion, true, log.as_deref(), &[]),
+                infra: mason_adapters::ci_infra::judge(
+                    &conclusion,
+                    true,
+                    log.as_deref(),
+                    &[],
+                    false,
+                ),
                 log: log.unwrap_or_default(),
                 job: j.name.clone(),
                 conclusion,
@@ -1693,6 +1699,7 @@ fn classify_and_file(
                             true,
                             log.as_deref(),
                             &[],
+                            false,
                         )
                     })
                     .flatten(),

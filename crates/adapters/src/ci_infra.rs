@@ -18,9 +18,10 @@ pub fn not_acquired(annotations: &str) -> bool {
         .contains("not acquired by runner")
 }
 
-/// A red whose every failed job is infrastructure: it says nothing about the change.
+/// A red whose every failed job is infrastructure, or was cancelled by MASON: it says nothing
+/// about the change.
 pub fn all_infra(jobs: &[JobFailure]) -> bool {
-    !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some())
+    !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some() || j.by_mason)
 }
 
 /// A red whose every failed job never got a runner: rerunning those jobs alone is enough.
@@ -65,14 +66,17 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
 
 /// Why a failed job looks like infrastructure, or `None` when it is a real failure.
 /// `conclusion` is the job's (`failure`, `cancelled`, `timed_out`, `startup_failure`);
-/// `steps_run` is whether any of its steps ran; `log` is its failed log, when fetched.
+/// `steps_run` is whether any of its steps ran; `log` is its failed log, when fetched;
+/// `by_mason` is whether MASON cancelled the job's run, which is then not infrastructure.
 pub fn judge(
     conclusion: &str,
     steps_run: bool,
     log: Option<&str>,
     extra: &[String],
+    by_mason: bool,
 ) -> Option<String> {
     match conclusion {
+        "cancelled" if by_mason => return None,
         "timed_out" => return Some("timed out".into()),
         "startup_failure" => return Some("failed to start".into()),
         "cancelled" if !steps_run => return Some(NEVER_GOT_A_RUNNER.into()),
@@ -93,7 +97,7 @@ mod tests {
     use super::*;
 
     fn j(c: &str, log: &str) -> Option<String> {
-        judge(c, true, Some(log), &[])
+        judge(c, true, Some(log), &[], false)
     }
 
     #[test]
@@ -102,8 +106,19 @@ mod tests {
         assert!(j("startup_failure", "").is_some());
         assert!(j("cancelled", "").is_some());
         assert_eq!(
-            judge("cancelled", false, None, &[]).as_deref(),
+            judge("cancelled", false, None, &[], false).as_deref(),
             Some("never got a runner")
+        );
+    }
+
+    #[test]
+    fn a_run_mason_cancelled_is_not_infrastructure() {
+        for steps_run in [true, false] {
+            assert_eq!(judge("cancelled", steps_run, None, &[], true), None);
+        }
+        assert_eq!(
+            judge("cancelled", true, None, &[], false).as_deref(),
+            Some("cancelled")
         );
     }
 
@@ -134,13 +149,27 @@ mod tests {
         ] {
             assert_eq!(j("failure", l), None, "{l}");
         }
-        assert_eq!(judge("failure", true, None, &[]), None);
+        assert_eq!(judge("failure", true, None, &[], false), None);
     }
 
     #[test]
     fn a_project_pattern_extends_the_defaults() {
         let extra = vec!["Simulator Flake".to_string()];
-        assert!(judge("failure", true, Some("the simulator flake again"), &extra).is_some());
-        assert!(judge("failure", true, Some("the simulator flake again"), &[]).is_none());
+        assert!(judge(
+            "failure",
+            true,
+            Some("the simulator flake again"),
+            &extra,
+            false
+        )
+        .is_some());
+        assert!(judge(
+            "failure",
+            true,
+            Some("the simulator flake again"),
+            &[],
+            false
+        )
+        .is_none());
     }
 }

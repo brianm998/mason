@@ -396,6 +396,7 @@ impl Source for Ci {
             infra: None,
             log: None,
             url: None,
+            ..Default::default()
         }]
     }
 }
