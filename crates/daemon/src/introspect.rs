@@ -1223,10 +1223,12 @@ pub fn cycle(d: &Arc<Daemon>) -> Value {
     let closed_now = close_loops(d);
     // Rules that earn nothing, and eval cases from corrected tasks (task 2102).
     let mut learned: Vec<u64> = vec![];
-    for (_, p) in &names {
+    for (pid, p) in &names {
         if !p.introspect().enabled {
             continue;
         }
+        // Once a week, the tests seen flaky most often (decision 4786).
+        filed.extend(crate::runs_alone::weekly_review(d, *pid, &p.id, now).map(|t| t.0));
         let ids: Vec<String> = crate::rules::load(&p.path, &p.base)
             .rules
             .iter()

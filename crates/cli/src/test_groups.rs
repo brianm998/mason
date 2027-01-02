@@ -213,6 +213,39 @@ pub fn table(project: &str, test_groups: &Value) -> String {
         .join("\n")
 }
 
+/// The tests that run one at a time after the parallel pass, with their flaky sightings of the
+/// last seven days; `None` when there is none.
+pub fn alone_table(runs_alone: &Value) -> Option<String> {
+    let rows = runs_alone.as_array().filter(|r| !r.is_empty())?;
+    let mut out =
+        "runs alone (flaky under load): sightings, nightly passes, suite, test".to_string();
+    for r in rows {
+        out.push_str(&format!(
+            "\n  {:>3}  {:>2}/20  {}  {}",
+            r["sightings"].as_u64().unwrap_or(0),
+            r["passes"].as_u64().unwrap_or(0),
+            r["suite"].as_str().unwrap_or("?"),
+            r["test"].as_str().unwrap_or("?"),
+        ));
+    }
+    Some(out)
+}
+
+/// The JSON answer: the test groups, with the runs-alone tests when there are any.
+fn with_alone(settings: &Value) -> Value {
+    let mut out = settings["test_groups"].clone();
+    if settings["runs_alone"]
+        .as_array()
+        .is_some_and(|r| !r.is_empty())
+    {
+        if out.is_null() {
+            out = json!({});
+        }
+        out["runs_alone"] = settings["runs_alone"].clone();
+    }
+    out
+}
+
 /// Run the command; the error is what to print.
 pub fn run(
     d: &Daemon,
@@ -246,9 +279,12 @@ pub fn run(
         call("GET", None)?
     };
     if json_out {
-        println!("{:#}", now["test_groups"]);
+        println!("{:#}", with_alone(&now));
     } else {
         println!("{}", table(project, &now["test_groups"]));
+        if let Some(text) = alone_table(&now["runs_alone"]) {
+            println!("\n{text}");
+        }
     }
     Ok(())
 }
@@ -296,6 +332,17 @@ mod tests {
         ] {
             assert!(parse(words(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_runs_alone_tests_are_listed_with_their_sightings() {
+        let s = json!({"test_groups": null, "runs_alone": [
+            {"suite": "cargo-workspace", "test": "a::b", "sightings": 4, "passes": 7}]});
+        let t = alone_table(&s["runs_alone"]).unwrap();
+        assert!(t.ends_with("    4   7/20  cargo-workspace  a::b"), "{t}");
+        assert_eq!(with_alone(&s)["runs_alone"], s["runs_alone"]);
+        assert_eq!(alone_table(&json!([])), None);
+        assert_eq!(with_alone(&json!({"runs_alone": []})), Value::Null);
     }
 
     #[test]

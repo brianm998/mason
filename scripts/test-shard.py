@@ -933,6 +933,9 @@ def main():
     # A landing run on this Mac is told the names it leaves out in this file, not in run.json.
     # Popped, so that the tests and what they start do not inherit it.
     listed = os.environ.pop("MASON_RUN_JSON", None)
+    # Tests flaky under load: left out of the parallel pass and run one at a time after it
+    # (decision 4786). Popped for the same reason.
+    serial = set(os.environ.pop("MASON_SERIAL_TESTS", "").split())
     ap.add_argument("--run-json", default=listed or ".mason/run.json")
     ap.add_argument("--shard", type=int, default=int(os.environ.get("MASON_SHARD", "0") or "0"))
     ap.add_argument("--shards", type=int, default=0)
@@ -1018,6 +1021,7 @@ def main():
         print("test-shard: no test executable found", file=sys.stderr)
         return 1
     failed, ran_exes, kept_total, retried = [], 0, 0, 0
+    alone_later = []
     ran_first = {}
     if first_of:
         ran_first, failed, retried = run_first(first_of, groups, root)
@@ -1068,10 +1072,14 @@ def main():
             done = ran_first.get((item["pkg"], item.get("kind"), item["name"]))
             if done:
                 mine = [n for n in mine if n not in done]
+            lt = next((g["lt_flags"] for g in gs if g["wanted"]), libtest)
+            alone = [n for n in mine if n in serial]
+            if alone:
+                mine = [n for n in mine if n not in serial]
+                alone_later.append((item, alone, e, lt))
             if not mine:
                 continue
             kept = len(mine)
-            lt = next((g["lt_flags"] for g in gs if g["wanted"]), libtest)
             head = [n for n in mine if n in first]
             if head:
                 # The task's own reds run first, in one invocation; a red stops the shard.
@@ -1107,6 +1115,21 @@ def main():
                 again = failed_names(out)
                 if 0 < len(again) <= IN_PLACE_MAX:
                     retried += rerun_in_place(item, again, next((g["lt_flags"] for g in gs if g["wanted"]), libtest), e, exe_limit())
+    # The tests that run alone, once every parallel pass is over.
+    for item, alone, e, lt in alone_later:
+        if not any(f.startswith("--test-threads") for f in lt):
+            lt = lt + ["--test-threads=1"]
+        emit(f"     Running {item['src']} ({item['exe']})")
+        rc, out = run([item["exe"], "--exact"] + alone + lt, item["dir"], e, exe_limit(), echo=emit)
+        ran_exes += 1
+        kept_total += len(alone)
+        if rc != 0:
+            emit(f"error: test failed, to rerun pass `-p {item['pkg']} --test {item['name']}` (exit status {rc})"
+                 + (f" (timed out after {exe_limit():g} s)" if rc == 124 and exe_limit() else ""))
+            failed.append(item["name"])
+            again = failed_names(out)
+            if rc != 124 and 0 < len(again) <= IN_PLACE_MAX:
+                retried += rerun_in_place(item, again, lt, e, exe_limit())
     # Doc tests, with cargo's own run so the lines are cargo's; each group's own, a command two
     # groups share runs once.
     doc_done = set()

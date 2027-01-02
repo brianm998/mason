@@ -520,6 +520,10 @@ def main():
     ts = _load_shard_helpers()
     # Not before the hand-overs above, which need it: the tests do not inherit it.
     os.environ.pop("MASON_RUN_JSON", None)
+    serial = sorted(set(os.environ.pop("MASON_SERIAL_TESTS", "").split()))
+    # Tests flaky under load: not in the parallel pass, one at a time after it (decision 4786).
+    only = " | ".join(f"test(={n})" for n in serial) or None
+    without = f"not ({only})" if only else None
     plan = {}
     try:
         with open(args.run_json, encoding="utf-8") as f:
@@ -546,9 +550,15 @@ def main():
     leave = set(plan.get("leave") or []) if args.run_json == listed else set()
     # Written before any build: the report is there for as long as the set runs.
     first = None if args.plan or prebuilt else ts.first_set(plan, groups, shards)
-    cmds = build_commands(groups, shard, shards, prebuilt, skip | leave)
+    def alone_commands():
+        if not only:
+            return []
+        return build_commands(groups, shard, shards, prebuilt, skip | leave,
+                              extra=["--test-threads", "1"], ran=only)
+
+    cmds = build_commands(groups, shard, shards, prebuilt, skip | leave, ran=without)
     if args.plan:
-        for c, _ in cmds:
+        for c, _ in cmds + alone_commands():
             print(" ".join(c))
         return 0
     if prebuilt:
@@ -562,10 +572,11 @@ def main():
     if first and first.lines:
         if run_first(first, groups, conv) != 0:
             failed.append("the first list")
-        cmds = build_commands(groups, shard, shards, prebuilt, skip | leave, ran=ran_filter(conv.results))
+        done = " & ".join(f"({x})" for x in (ran_filter(conv.results), without) if x) or None
+        cmds = build_commands(groups, shard, shards, prebuilt, skip | leave, ran=done)
     if first:
         first.write(True)
-    for cmd, genv in cmds:
+    for cmd, genv in cmds + alone_commands():
         e = dict(genv)
         e.setdefault("NO_COLOR", "1")
         if run_converted(cmd, e, conv) != 0:

@@ -318,6 +318,14 @@ fn a_base_red_that_fails_alone_three_times_is_filed_as_today() {
         .any(|r| r.test == "t_busy"));
     assert_eq!(alone_runs(&w), 3);
     assert!(flakes(&w.d).is_empty());
+    // On record as failing alone: landing may file a task for it (decision 4786).
+    assert!(mason_daemon::runs_alone::failed_alone(
+        &w.d.store,
+        "scratch",
+        "cargo-workspace",
+        "t_busy",
+        mason_daemon::daemon::now_ms(),
+    ));
 }
 
 #[test]
