@@ -855,7 +855,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "verdict": {"type": "string", "enum": ["answer", "escalate"]},
                 "answer": {"type": "string", "description": "verdict answer: an option's number, or the answer in words; up to 1000 characters"},
                 "reasoning": {"type": "string", "description": "Why, in a few sentences; up to 2000 characters. The owner reads it when you escalate"},
-                "evidence": {"type": "string", "description": "verdict answer: the decisive lines you read, copied exactly (file and lines)"}
+                "evidence": {"type": "string", "description": "verdict answer: the decisive lines you read, copied exactly (file and lines)"},
+                "fact": {"type": "integer", "description": "verdict answer: the number of the project fact that answers the question, if one does"},
+                "same_as": {"type": "integer", "description": "verdict escalate: the number of a task whose open question is this one (same subject and the same options), if one is"}
             }),
             &["verdict", "reasoning"],
         ),

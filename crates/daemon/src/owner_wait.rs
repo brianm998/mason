@@ -294,6 +294,10 @@ pub fn expire(d: &Arc<Daemon>, now: u64) -> (Vec<u64>, Vec<u64>) {
         if crate::deferred::waiting(d, t.id.0) {
             continue;
         }
+        // Joined to another task's card (#5060): that card is the one reminded and answered.
+        if crate::questiononce::primary_of(d, t.id).is_some() {
+            continue;
+        }
         let (card, hash, asked, stored) = if t.state == State::NeedsAttention {
             let Some((c, h)) = crate::attention::card_of(d, &t) else {
                 continue;
