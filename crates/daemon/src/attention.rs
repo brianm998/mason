@@ -2160,6 +2160,8 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             State::NeedsAttention | State::Failed if answered.contains_key(&t.id.0) => {}
             // Its question is on another task's card, which alerts for both (#5060).
             State::NeedsAttention if joins.iter().any(|j| j.task == t.id.0) => {}
+            // An explorer's close nobody needs to answer: its window closes it (`closer.rs`).
+            State::NeedsAttention if crate::closer::quiet(d, t) => {}
             State::NeedsAttention => {
                 let mut ask = card_of(d, t).map_or_else(String::new, |(c, _)| c.ask);
                 let others: Vec<u64> = joins
