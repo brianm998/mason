@@ -68,7 +68,7 @@ for line in sys.stdin:
 "#;
 const PARSER_PATH: &str = ".mason/extensions/lines/parser.py";
 
-const TOML: &str = "window = \"60s\"\nmax_size = 1\nparallel = 1\n\
+const TOML: &str = "window = \"5s\"\nmax_size = 1\nparallel = 1\n\
     [[tier]]\nname = \"batch\"\nsuites = [\"alpha\", \"beta\"]\n";
 
 /// A world whose `alpha` runs `read`; each run of it adds a line to `runs` beside the world.
