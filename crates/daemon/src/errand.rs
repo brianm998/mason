@@ -198,7 +198,10 @@ fn give(d: &Arc<Daemon>, task: TaskId, card: &Card, hash: &str, done: &Done) -> 
                 &d.task_dir(task),
                 now_ms(),
                 crate::ownernotes::NOTE_STEP,
-                &format!("the pipeline answered \"{}\" itself. {}", card.ask, done.ran),
+                &format!(
+                    "the pipeline answered \"{}\" itself. {}",
+                    card.ask, done.ran
+                ),
                 "system",
                 "daemon",
             );
@@ -297,7 +300,10 @@ fn session_on(
     key: &str,
 ) -> Result<StepReport, String> {
     let d = &c.d;
-    let contract = ContractHandle::new(StepKind::Errand, Box::new(mason_adapter_api::contract::NoChecks));
+    let contract = ContractHandle::new(
+        StepKind::Errand,
+        Box::new(mason_adapter_api::contract::NoChecks),
+    );
     crate::statetools::attach(&contract, d);
     {
         let (d2, wt, ran) = (d.clone(), wt.to_path_buf(), ran.clone());
@@ -439,7 +445,11 @@ fn run(c: &Ctx, card: &Card, runs: bool) -> Outcome {
 fn judge(card: &Card, submission: &Value, ran: String) -> Outcome {
     match submission["outcome"].as_str() {
         Some("done") => {
-            let said = submission["answer"].as_str().unwrap_or("").trim().to_string();
+            let said = submission["answer"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
             match crate::attention::errand_may_answer(card, &said) {
                 Ok(()) => Outcome::Done(Done { said, ran }),
                 Err(why) => Outcome::Cannot(format!("its answer was not given: {why}")),
@@ -468,14 +478,10 @@ fn await_run(c: &Ctx, ran: String) -> Outcome {
         Some(Err(_)) => return Outcome::Nothing,
         None => None,
     };
-    let note = crate::agentrun::await_result(
-        &c.d,
-        &c.project,
-        c.task.0,
-        &c.task_dir(),
-        &c.wt,
-        &|| crate::jobs::still_open(c),
-    );
+    let note =
+        crate::agentrun::await_result(&c.d, &c.project, c.task.0, &c.task_dir(), &c.wt, &|| {
+            crate::jobs::still_open(c)
+        });
     tracing::info!(task = c.task.0, "errand run: {:?}", began.elapsed());
     let Some(note) = note else {
         return Outcome::Nothing;

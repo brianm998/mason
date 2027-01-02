@@ -97,9 +97,7 @@ fn within(path: &Path, roots: &[PathBuf]) -> Result<Option<PathBuf>, String> {
         return Err(refusal("a path is absolute and has no `..`"));
     }
     let roots: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
-    let outside = || {
-        refusal("the path is outside the project's checkout and MASON's data folder")
-    };
+    let outside = || refusal("the path is outside the project's checkout and MASON's data folder");
     // Something that is not there is judged by the nearest folder that is.
     let real = path.canonicalize().ok();
     let judged = match &real {
@@ -204,7 +202,11 @@ fn schedules(d: &Daemon, project: &str) -> Result<String, String> {
 
 /// The registration file, with the value of any line that names a secret left out.
 fn registration(d: &Daemon, project: &str) -> Result<String, String> {
-    let file = d.cfg.config_dir.join("projects").join(format!("{project}.toml"));
+    let file = d
+        .cfg
+        .config_dir
+        .join("projects")
+        .join(format!("{project}.toml"));
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
     Ok(text
         .lines()

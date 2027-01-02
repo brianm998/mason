@@ -149,7 +149,9 @@ fn read_host_refuses_a_command_off_its_list() {
     let checkout = s.repo.clone();
     let run = |c: &str| mason_daemon::readhost::answer(&d, "scratch", &checkout, c);
     let log = d.cfg.data_dir.join("archive.log");
-    assert!(run(&format!("tail {}", log.display())).unwrap().contains("built"));
+    assert!(run(&format!("tail {}", log.display()))
+        .unwrap()
+        .contains("built"));
     assert!(run(&format!("exists {}/nothing", d.cfg.data_dir.display()))
         .unwrap()
         .contains("absent"));
@@ -192,7 +194,9 @@ fn the_errand_session_cannot_approve_or_write() {
 #[test]
 fn the_daily_limit_sends_further_errands_to_the_owner() {
     let (_s, d) = start(errand_card(ASK), |_| {
-        json!([submit(json!({"outcome": "done", "answer": "the sum is 0f1e2d"}))])
+        json!([submit(
+            json!({"outcome": "done", "answer": "the sum is 0f1e2d"})
+        )])
     });
     let other = file_task_as(&d, "Other", "Later.", true, TrustSource::Owner, true);
     for n in 0..errand::PER_DAY {
