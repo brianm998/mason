@@ -31,6 +31,18 @@ budget = "4h"
 # submitted change and refuses a red one. None of them compiles anything.
 submit_gate = true
 submit_gate_suites = ["fmt", "guards", "exit-guards", "exit-census", "repo-scan"]
+next = "review"
+
+# A second model reads every change (a step `when` is refused today, so it cannot depend on the
+# testing level). Review comes before test: a review red sends the work back to develop, and with
+# test first every such red would run the test step again (decision 4804). MASON's own rules for
+# it are in .mason/prompts/review.md.
+[step.review]
+type = "agent"
+category = "review"
+agent = "light"
+max_rounds = 2
+on_red = "develop"
 next = "test"
 
 # Workspace test runs, after their build. Two at once; the owner's limit
