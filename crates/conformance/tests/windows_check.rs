@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The `windows-check` suite (#2648): run by the landing tier (not the test step) on a
+//! The `windows-check` suite (#2648): run by the test step and the landing tier on a
 //! Windows runner, and the impact map selects it for Rust and manifest changes but not for docs.
 
 use std::path::PathBuf;
@@ -19,15 +19,20 @@ fn selects(doc: &toml_edit::DocumentMut, glob: &str) -> bool {
 }
 
 #[test]
-fn windows_check_runs_in_landing_on_windows_and_not_in_the_test_step() {
+fn windows_check_runs_in_the_test_step_and_in_landing_on_windows() {
     let d = read(".mason/mason.toml");
     let s = &d["suite"]["windows-check"];
-    // Its own level, bound to nothing (2026-12-17).
+    // Its own level, which the test step and `run_check` run (decision 4756).
     let level = s["level"].as_str().unwrap();
     assert_eq!(level, "portability");
-    // No binding names the level: the test step does not run it (decision 2967).
-    assert!(d["binding"].get(level).is_none());
-    assert!(!d["step"]["test"]["suites"]
+    assert!(d["binding"][level]["when"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("test_step")));
+    // The level is what makes the step leave it to landing; it holds no slot of this machine.
+    assert!(s.get("uses").is_none());
+    assert!(d["step"]["test"]["suites"]
         .as_array()
         .unwrap()
         .iter()

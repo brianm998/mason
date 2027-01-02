@@ -161,7 +161,11 @@ pub fn builds_per_suite(c: &Ctx) -> bool {
 pub(super) fn queues_per_suite(def: &Definition, step: &Step, chosen: &[Suite]) -> bool {
     chosen
         .iter()
-        .any(|s| s.build.is_some() || run_needs(def, step, s).exclusive)
+        // One that may be left to landing asks for its own runner unit, so that its wait is bounded
+        // and no lease of the whole step waits for it (decision 4756).
+        .any(|s| {
+            s.build.is_some() || s.may_be_left_to_landing() || run_needs(def, step, s).exclusive
+        })
         || chosen.iter().filter(|s| compile_only(def, step, s)).count() > 1
 }
 
