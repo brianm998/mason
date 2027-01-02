@@ -1066,6 +1066,13 @@ impl<'a> Ctx<'a> {
         if let Some(a) = self.answered(t) {
             return plain(a.text(), "other");
         }
+        // An explorer's close says when its window ends, in the task and in every list.
+        if t.state == State::NeedsAttention {
+            if let Ok(Some(c)) = self.d.store.explore_close(t.id.0) {
+                let at = crate::ci_schedule::when_text(c.deadline_ms, self.now);
+                return plain(format!("Closes by itself at {at} unless reopened"), "");
+            }
+        }
         let red = || self.red_wait(t).map(|i| i.sentence);
         let (view, waits) = (&self.wait_view, &self.waits);
         if let Some((line, kind)) = step_wait_words(self.d, t.id, view, waits, red, self.now) {

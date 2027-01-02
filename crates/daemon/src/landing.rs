@@ -305,6 +305,9 @@ struct Link {
     went_red: std::sync::atomic::AtomicBool,
     /// The batch this one is (or was last) stacked on.
     ahead: Mutex<Option<Arc<Link>>>,
+    /// It waits for the owner to approve a suite parser's extension (decision 4776): it holds
+    /// no lane and is not a red.
+    parked: std::sync::atomic::AtomicBool,
     /// The owner abandoned the batch (`POST /batches/{id}/abandon`), with this reason: its runs
     /// stop, nothing it found counts, and its members queue again without a mark against them.
     abandoned: Mutex<Option<String>>,
@@ -344,6 +347,10 @@ impl Link {
 
     fn failed(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn parked(&self) -> bool {
+        self.parked.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn ahead(&self) -> Option<Arc<Link>> {
@@ -2255,11 +2262,23 @@ impl Landing {
         self.lock().running.get(&p).map_or(0, Vec::len)
     }
 
+    /// The running batches that wait for a parser's approval and left the line.
+    fn parked_batches(&self, p: ProjectId) -> Vec<u64> {
+        let g = self.lock();
+        g.running.get(&p).map_or_else(Vec::new, |r| {
+            r.iter()
+                .filter(|r| r.link.parked())
+                .map(|r| r.link.batch.load(std::sync::atomic::Ordering::SeqCst))
+                .collect()
+        })
+    }
+
     /// The running batches that went red and left the line (#3022): nothing waits behind them.
     pub(crate) fn red_batches(&self, p: ProjectId) -> Vec<u64> {
         let g = self.lock();
         g.running.get(&p).map_or_else(Vec::new, |r| {
             r.iter()
+                .filter(|r| !r.link.parked())
                 .filter(|r| g.searching.contains(&(Arc::as_ptr(&r.link) as usize)))
                 .map(|r| r.link.batch.load(std::sync::atomic::Ordering::SeqCst))
                 .collect()
@@ -4634,12 +4653,13 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
     if d.landing.lock().next_group.contains(&w.task) {
         return "waiting for the next group".into();
     }
+    let parked = d.landing.parked_batches(pid);
     let open: Vec<(u64, String)> = d
         .store
         .batches(Some(&pname), 50)
         .unwrap_or_default()
         .into_iter()
-        .filter(|b| b.finished_at.is_none())
+        .filter(|b| b.finished_at.is_none() && !parked.contains(&b.id))
         .map(|b| (b.id, b.phase))
         .collect();
     let wait = wait_text(&open, &d.landing.red_batches(pid));
@@ -7507,6 +7527,7 @@ fn lane_holders(running: &[Running], searching: &HashSet<usize>, fp: &Footprint)
 fn quick_group_room(running: &[Running], searching: &HashSet<usize>) -> Option<Footprint> {
     let waits = running
         .iter()
+        .filter(|r| !r.link.parked())
         .any(|r| r.link.quick() || r.link.reverifies.load(std::sync::atomic::Ordering::SeqCst));
     if waits {
         return None;
@@ -8179,6 +8200,29 @@ fn delete_ref(d: &Daemon, repo: &Path, remote: &str, name: &str, backoff: &[Dura
 
 // ---- one batch ----------------------------------------------------------------------
 
+/// A suite of a batch whose results nobody can read yet: its parser's extension, as it stands,
+/// is not approved.
+#[derive(PartialEq, Eq)]
+struct UnreadSuite {
+    suite: String,
+    parser: String,
+    /// The extension and its hash.
+    name: String,
+    hash: String,
+}
+
+/// What [`Runner::parser_gate`] makes of a run that cannot be read.
+enum ParserGate {
+    /// The wait is over: select and run again.
+    Again,
+    /// The batch stops: this is the run's result, which counts for nothing.
+    End(Box<crate::suites::OverRun>),
+}
+
+fn waits_on(a: &mason_core::Activity, on: &str) -> bool {
+    matches!(a, mason_core::Activity::Waiting(mason_core::WaitReason::On(w)) if w == on)
+}
+
 struct WaitingCheck<'a>(&'a Runner);
 
 impl<'a> WaitingCheck<'a> {
@@ -8299,6 +8343,7 @@ impl Runner {
             reused: std::sync::atomic::AtomicUsize::new(0),
             yielded: std::sync::atomic::AtomicBool::new(false),
             pin_cut: std::sync::atomic::AtomicBool::new(false),
+            parser_yield: Default::default(),
             rejudge: Default::default(),
             hunt_restarts: Default::default(),
             hunt: Default::default(),
@@ -8519,6 +8564,9 @@ struct Runner {
     /// A split stopped before it had an answer because an update is waiting (it is read and
     /// cleared by [`Runner::pin_cut`]); an answer it did reach is settled first (#2014).
     pin_cut: std::sync::atomic::AtomicBool,
+    /// Why the batch gives its tasks back for a parser's approval, when it cannot wait where it
+    /// is (decision 4776): nothing it runs from here counts.
+    parser_yield: Mutex<Option<String>>,
     /// The red round's red as the known-red ledger stands (s3879); `None` outside one.
     rejudge: Mutex<Option<crate::landing_rejudge::Rejudge>>,
     /// Splits started over because the ledger changed: keeps their run ids apart.
@@ -9712,6 +9760,9 @@ impl Runner {
                     self.say(&format!(
                         "waiting to land again (batch #{batch_id} stopped: Land now on a member)"
                     ));
+                } else if let Some(why) = self.parser_yield() {
+                    self.say(&format!("waiting to land again (batch #{batch_id}: {why})"));
+                    note = why;
                 } else if self.forced() {
                     note = "a member was forced by the owner: the batch stopped and its tasks are queued again; the forced one lands alone".to_string();
                     self.say(&format!(
@@ -14670,6 +14721,8 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
+        // As given: a run started over after a wait selects again from it.
+        let unscoped = def;
         let paths = definition_selection::paths_between(wt, base, "HEAD");
         let impact = self.worktree_impact(wt, base, paths.clone());
         let scoped = impact.view(def);
@@ -14782,6 +14835,23 @@ impl Runner {
             }
         }
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
+        // Before anything is built or run: a run nobody can read is no test time well spent.
+        let again = || {
+            self.run_local_with_base_excuses(
+                unscoped,
+                suites,
+                wt,
+                base,
+                log_dir,
+                prefix,
+                base_excuses,
+            )
+        };
+        match self.parser_gate(def, &local) {
+            Some(ParserGate::Again) => return again(),
+            Some(ParserGate::End(r)) => return *r,
+            None => {}
+        }
         // This run's own name, which its ids and records start with.
         let run = (!local.is_empty()).then(|| {
             let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -14942,6 +15012,12 @@ impl Runner {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 r
             });
+            // An approval withdrawn while it ran: the red says nothing. No slot is held while
+            // the batch waits.
+            if !r.green && self.parser_withdrawn(def, &local) {
+                drop((_lease, cover));
+                return again();
+            }
             self.point("suites_finished");
             self.group_reds
                 .lock()
@@ -16423,6 +16499,23 @@ impl Runner {
     ) -> crate::suites::OverRun {
         let names: Vec<String> = failing.keys().cloned().collect();
         let (names, stopped) = self.without_stopped(def, names);
+        let again = || {
+            self.run_alone_until(
+                def,
+                failing,
+                wt,
+                log_dir,
+                prefix,
+                build,
+                serial,
+                stop_runs.clone(),
+            )
+        };
+        match self.parser_gate(def, &names) {
+            Some(ParserGate::Again) => return again(),
+            Some(ParserGate::End(r)) => return *r,
+            None => {}
+        }
         if names.is_empty() {
             return crate::suites::OverRun {
                 green: true,
@@ -16448,7 +16541,7 @@ impl Runner {
         };
         let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|sc| {
+        let r = std::thread::scope(|sc| {
             sc.spawn(|| self.mirror(&stop));
             let r = crate::suites::run_alone_until(
                 &self.d,
@@ -16462,12 +16555,17 @@ impl Runner {
                 build,
                 serial,
                 &cover,
-                stop_runs,
+                stop_runs.clone(),
             );
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            self.heed_network(&r);
             r
-        })
+        });
+        if !r.green && self.parser_withdrawn(def, &names) {
+            drop((_lease, cover));
+            return again();
+        }
+        self.heed_network(&r);
+        r
     }
 
     /// Run `asked`, the reproduced reds no ledger entry explains, at the batch's base before
@@ -16791,6 +16889,192 @@ impl Runner {
         go
     }
 
+    fn parser_yield(&self) -> Option<String> {
+        self.parser_yield
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The first of `suites` whose parser comes from an extension the owner has not approved.
+    fn unapproved_parser(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+    ) -> Option<UnreadSuite> {
+        suites.iter().find_map(|suite| {
+            let parser = def.testing.suite(suite)?.plugin_parser.clone()?;
+            let what = format!("parser:{parser}");
+            let (name, hash) = crate::plugins::unapproved_provider(&self.d, self.project(), &what)?;
+            Some(UnreadSuite {
+                suite: suite.clone(),
+                parser,
+                name,
+                hash,
+            })
+        })
+    }
+
+    /// A run of `suites` was red and one of them can no longer be read: the red is not judged.
+    fn parser_withdrawn(&self, def: &mason_definition::Definition, suites: &[String]) -> bool {
+        !self.forced()
+            && self.superseded().is_none()
+            && self.unapproved_parser(def, suites).is_some()
+    }
+
+    /// A suite whose parser the owner has not approved would be red for that alone, which no
+    /// change to the code can fix (decision 4776). Before `suites` run, the batch waits for the
+    /// approval; in the search for a red's cause, where a wait would count against
+    /// `on_red.cause_cap`, it gives its tasks back and the next batch waits. `None`: run them.
+    fn parser_gate(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+    ) -> Option<ParserGate> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let want = self.unapproved_parser(def, suites)?;
+        let end = |r| Some(ParserGate::End(Box::new(r)));
+        if self.forced() {
+            return end(self.forced_out());
+        }
+        // Nothing run on a lost stack counts.
+        if self.superseded().is_some() {
+            return end(crate::suites::OverRun {
+                green: true,
+                ..Default::default()
+            });
+        }
+        if self.link.went_red.load(SeqCst) || self.searching.load(SeqCst) > 0 || self.hunt.hunting()
+        {
+            self.give_back_for_parser(format!(
+                "{}: the batch stopped its search and queued its tasks again",
+                crate::plugins::approval_wait_reason(&want.name, &want.hash)
+            ));
+            return end(self.forced_out());
+        }
+        self.wait_for_parser(def, &want);
+        if self.forced() || self.yielded.load(SeqCst) || self.d.is_shutting_down() {
+            return end(self.forced_out());
+        }
+        Some(ParserGate::Again)
+    }
+
+    fn give_back_for_parser(&self, why: String) {
+        self.parser_yield
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(why);
+    }
+
+    /// Hold the batch, with no slot and no place in the lane, until there is nothing left to
+    /// wait for: these bytes are approved, the extension is refused, removed or changed, the
+    /// suite leaves the batch's run, or the batch has to stop.
+    fn wait_for_parser(&self, def: &mason_definition::Definition, want: &UnreadSuite) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let d = &self.d;
+        let batch = self.batch_id.load(SeqCst);
+        let on = crate::plugins::approval_wait_reason(&want.name, &want.hash);
+        let said = format!("batch #{batch} waits: {on}");
+        let key = Arc::as_ptr(&self.link) as usize;
+        // Out of the line, and nothing is built on its tree while it waits.
+        self.link.parked.store(true, SeqCst);
+        self.link.failed.store(true, SeqCst);
+        let left = d.landing.lock().searching.insert(key);
+        d.landing.wake();
+        crate::landing_stuck::hold(d, batch);
+        let row = WaitingCheck::start(self, &said);
+        self.say(&said);
+        d.poke();
+
+        let uses = |x: &mason_definition::Definition| {
+            x.testing
+                .suite(&want.suite)
+                .and_then(|s| s.plugin_parser.as_deref())
+                == Some(want.parser.as_str())
+        };
+        let first = d.current_def(self.pid);
+        let used = uses(&first);
+        let suite = std::slice::from_ref(&want.suite);
+        let mut looked = Instant::now();
+        loop {
+            if d.is_shutting_down() || d.landing.holds_batch_work(self.pid) {
+                self.yielded.store(true, SeqCst);
+                break;
+            }
+            if self.forced()
+                || self.superseded().is_some()
+                || self.unapproved_parser(def, suite).as_ref() != Some(want)
+                || self.without_stopped(def, suite.to_vec()).0.is_empty()
+            {
+                break;
+            }
+            if looked.elapsed() >= d.cfg.base_red_poll {
+                looked = Instant::now();
+                let _ = d.fetch_remote(self.pid);
+                let now = d.current_def(self.pid);
+                if used && now.hash != first.hash && !uses(&now) {
+                    self.give_back_for_parser(format!(
+                        "`{}` no longer reads its results with `{}`: the batch queued its tasks \
+                         again",
+                        want.suite, want.parser
+                    ));
+                    break;
+                }
+            }
+            self.show_parser_wait(&on);
+            self.alive(1);
+            d.wait_for_shutdown(Duration::from_millis(250));
+        }
+
+        self.end_parser_wait(&on);
+        drop(row);
+        crate::landing_stuck::release(d, batch, now_ms());
+        if left {
+            d.landing.lock().searching.remove(&key);
+        }
+        self.link.parked.store(false, SeqCst);
+        d.landing.wake();
+        d.poke();
+    }
+
+    /// Every member still in the batch shows the wait (again, if something else ended it).
+    fn show_parser_wait(&self, on: &str) {
+        let Ok(w) = self.d.world() else { return };
+        for m in &self.waits {
+            if !self.member_tasks.contains(&m.task) || self.left(m.task.0) {
+                continue;
+            }
+            if w.tasks
+                .get(&m.task)
+                .is_some_and(|t| waits_on(&t.activity, on))
+            {
+                continue;
+            }
+            self.d.emit_for_run(
+                m.task,
+                m.run,
+                EventKind::WaitStarted {
+                    task: m.task,
+                    on: on.to_string(),
+                    class: Some("extension-approval".into()),
+                },
+            );
+        }
+    }
+
+    fn end_parser_wait(&self, on: &str) {
+        let Ok(w) = self.d.world() else { return };
+        for m in &self.waits {
+            if w.tasks
+                .get(&m.task)
+                .is_some_and(|t| waits_on(&t.activity, on))
+            {
+                self.d
+                    .emit_for_run(m.task, m.run, EventKind::WaitEnded { task: m.task });
+            }
+        }
+    }
+
     /// The members that are forced at the head they joined with. Read live, as the owner may
     /// press Force while the batch is already verifying.
     fn forced_members(&self) -> Vec<TaskId> {
@@ -16806,17 +17090,20 @@ impl Runner {
     fn forced_out(&self) -> crate::suites::OverRun {
         self.yielded
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        crate::suites::OverRun {
-            green: false,
-            failed: BTreeSet::new(),
-            notes: vec![format!(
+        let note = self.parser_yield().unwrap_or_else(|| {
+            format!(
                 "a member was forced by the owner: this batch stops and queues its tasks again; the forced one lands alone, the rest are verified in a new batch (tasks {:?})",
                 self.forced_members()
                     .iter()
                     .chain(self.land_now_split().iter())
                     .map(|t| t.0)
                     .collect::<Vec<_>>()
-            )],
+            )
+        });
+        crate::suites::OverRun {
+            green: false,
+            failed: BTreeSet::new(),
+            notes: vec![note],
             failing: Default::default(),
             ..Default::default()
         }
@@ -16840,6 +17127,7 @@ impl Runner {
         // An abandoned batch stops the same way, whatever its kind, and so does one whose
         // cause hunt is out of time: nothing it runs from here counts.
         self.link.abandoned().is_some()
+            || self.parser_yield().is_some()
             || self.cap_hit()
             || self.hunt_land_now()
             || (self.kind != "force"
