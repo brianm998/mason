@@ -260,3 +260,12 @@ A CI job is judged from its log, and is a warning only when the log accounts for
 names match the summaries' counts, and, without `test-shard.py`, cargo's closing
 `error: N targets failed` shows that `--no-fail-fast` ran every target. A red that names no test
 (lint, build, floor, a job list with no log) stays red.
+
+## Tests that run alone
+
+A test of a cargo suite that is seen flaky in three tasks within seven days is put on the project's
+runs-alone list instead of into quarantine (decision 4786). Runs leave it out of the parallel pass
+and run it afterwards with `--test-threads=1`; it still fails the run when it fails. The nightly
+run keeps it in the parallel pass, and 20 passes there take it off the list.
+`mason project test-groups <P>` shows the list under the groups, with each test's flaky sightings
+of the last seven days and its nightly passes, whether or not the project has test groups.
