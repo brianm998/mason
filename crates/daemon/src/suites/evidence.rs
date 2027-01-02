@@ -793,7 +793,7 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
         .spawn(move || {
             let ran = Mutex::new(vec![task.0]);
             let group = || {
-                let mut v = LEDGER_GROUPS.close(me, &project2);
+                let mut v = LEDGER_GROUPS.close(me, &project2, task.0);
                 if !v.contains(&task.0) {
                     v.insert(0, task.0);
                 }
@@ -802,8 +802,10 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
             };
             let res = ledger_run_tasks(&d2, task, &group);
             // Closed already on every path that got a lease; this takes the joiners of one that
-            // failed before it.
-            let late = LEDGER_GROUPS.close(me, &project2);
+            // failed before it. Never the group of a later re-run that waits for its own lease:
+            // forgotten here, it would be started twice, and the second start deletes the
+            // checkout the first one is running in (both use the task's `ledger/wt`).
+            let late = LEDGER_GROUPS.close(me, &project2, task.0);
             match res {
                 Ok(m) => tracing::info!(task = task.0, "{m}"),
                 Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
@@ -821,7 +823,7 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
         })
         .is_ok();
     if !started {
-        LEDGER_GROUPS.close(me, &project);
+        LEDGER_GROUPS.close(me, &project, task.0);
         d.ledger_reruns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
