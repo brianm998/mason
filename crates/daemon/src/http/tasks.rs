@@ -346,6 +346,10 @@ fn task_json(
         v["run_on"] = crate::place::effective_line(d, t.id.0);
         // How much testing the filer asked for (#3302).
         v["testing"] = testing_json(d, t.id.0);
+        // What it repairs, and what repairs it (#5055).
+        let (caused_by, later_fixed_by) = crate::fix_cause::of_task(d, t.id.0);
+        v["caused_by"] = caused_by;
+        v["later_fixed_by"] = later_fixed_by;
         // The live GitHub runs of its step and of its landing batch, each with a link (#2663).
         v["active_github"] = json!(crate::views::Ctx::new(d, w)
             .row(t)
