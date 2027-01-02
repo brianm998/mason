@@ -1812,8 +1812,16 @@ async fn diagnose_now(
 /// Apply or dismiss a pending diagnosis the owner chose (s250).
 async fn decide_diagnosis(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path((id, did, what)): Path<(u64, u64, String)>,
 ) -> Res {
+    // `option-K`: another option of a card the pipeline applied (decision 4803).
+    let option = what
+        .strip_prefix("option-")
+        .and_then(|k| k.parse::<usize>().ok());
+    if option.is_some() {
+        owner_only(&d, &who_of(&headers), "change an applied diagnosis")?;
+    }
     let d2 = d.clone();
     let said = d
         .pool
@@ -1837,7 +1845,11 @@ async fn decide_diagnosis(
                 "dismiss" => crate::diagnose::dismiss(&d2, &row)
                     .map(|_| "dismissed".to_string())
                     .map_err(|e| fail(StatusCode::CONFLICT, e)),
-                _ => Err(fail(StatusCode::BAD_REQUEST, "apply or dismiss")),
+                _ => match option.and_then(|k| k.checked_sub(1)) {
+                    Some(i) => crate::diagnose::choose(&d2, &row, i)
+                        .map_err(|e| fail(StatusCode::CONFLICT, e)),
+                    None => Err(fail(StatusCode::BAD_REQUEST, "apply, dismiss or option-N")),
+                },
             }
         })
         .await

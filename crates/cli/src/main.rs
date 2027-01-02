@@ -143,7 +143,7 @@ mason: command-line client for the MASON pipeline
                                       the message is shown once in the next round's prompt
   mason task diagnose <id>            ask for a diagnosis of a failed task (owner only)
   mason task brief <id>               the recovery brief a hand-off left on a failed or stuck task (what failed, what was tried, how to resume)
-  mason task diagnosis <id> [apply|dismiss N]   what the diagnosis agent said about a failed task;
+  mason task diagnosis <id> [apply|dismiss N|option N K]   what the diagnosis agent said about a failed task;
                                       apply (its recommended option) or dismiss a pending one
   mason task submit <branch> --project P [--title T] [--body-file F] [--review|--no-review]
                                       hand a pushed, finished branch to the pipeline: it starts at the test
@@ -5946,6 +5946,9 @@ fn main() {
                     let id = task_id(&mut a);
                     let what = a.pos();
                     let n = a.pos();
+                    let k = (what.as_deref() == Some("option"))
+                        .then(|| a.pos().and_then(|k| k.parse::<u64>().ok()))
+                        .flatten();
                     finish(&a);
                     match (what.as_deref(), n.and_then(|n| n.parse::<u64>().ok())) {
                         (None, _) => {
@@ -5980,7 +5983,19 @@ fn main() {
                             ));
                             println!("Diagnosis #{n}: {}", r["said"].as_str().unwrap_or("done"));
                         }
-                        _ => die("usage: mason task diagnosis <id> [apply|dismiss N]"),
+                        (Some("option"), Some(n)) => {
+                            let Some(k) = k else {
+                                die("usage: mason task diagnosis <id> option N K")
+                            };
+                            act_as_owner();
+                            let r = or_die(d.call(
+                                "POST",
+                                &format!("/tasks/{id}/diagnoses/{n}/option-{k}"),
+                                Some(&json!({})),
+                            ));
+                            println!("Diagnosis #{n}: {}", r["said"].as_str().unwrap_or("done"));
+                        }
+                        _ => die("usage: mason task diagnosis <id> [apply|dismiss N|option N K]"),
                     }
                 }
                 "skip" => {
