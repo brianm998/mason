@@ -675,39 +675,84 @@ pub fn suites_as(
     use crate::suites::WholeState;
     let go = || -> Result<String, String> {
         repo.fetch()?;
-        let tip = repo.tip()?;
-        // Nothing runs from an earlier daemon, so a row still open was cut off by a restart.
-        cut_off_lost(d, pid, asked.schedule);
-        let record = decide_full_proved(d, pid, asked.schedule, &tip, repo, now, &ci.suites);
-        if !record.start && !asked.force {
-            return Ok(format!("not run: {}", record.reason));
-        }
         let project = project_name(d, pid);
-        let _ = d.store.add_full_test(&FullTestRow {
-            project,
-            schedule: asked.schedule.to_string(),
-            commit: tip.clone(),
-            trigger: asked.trigger.to_string(),
-            started_ms: now,
-            ..Default::default()
+        let rows = d
+            .store
+            .full_tests(&project, asked.schedule)
+            .unwrap_or_default();
+        // A nightly an earlier daemon left running goes on at its own commit, on its own row.
+        let resumed = rows.first().filter(|r| {
+            lost_nightly(&rows) && crate::suites::full_run_survives(d, &project, &r.commit)
         });
+        let trigger = resumed.map_or(asked.trigger, |_| full::NIGHTLY);
+        let started_ms = resumed.map_or(now, |r| r.started_ms);
+        let tip = match resumed {
+            Some(r) => r.commit.clone(),
+            None => {
+                let tip = repo.tip()?;
+                // Nothing else runs from an earlier daemon, so a row still open was cut off
+                // by a restart.
+                cut_off_lost(d, pid, asked.schedule);
+                let record =
+                    decide_full_proved(d, pid, asked.schedule, &tip, repo, now, &ci.suites);
+                if !record.start && !asked.force {
+                    return Ok(format!("not run: {}", record.reason));
+                }
+                let _ = d.store.add_full_test(&FullTestRow {
+                    project: project.clone(),
+                    schedule: asked.schedule.to_string(),
+                    commit: tip.clone(),
+                    trigger: trigger.to_string(),
+                    started_ms: now,
+                    ..Default::default()
+                });
+                tip
+            }
+        };
         // Under test groups the nightly is what times every test and sorts the groups again, so
         // a suite some other run (a CI job) proved green at this commit still runs.
-        let timing = asked.trigger == full::NIGHTLY
-            && crate::test_groups::groups_of(d, &project_name(d, pid)).is_some();
-        let force = asked.force || timing;
+        let timing =
+            trigger == full::NIGHTLY && crate::test_groups::groups_of(d, &project).is_some();
+        // A run that goes on does not repeat what it already proved green.
+        let force = asked.force || (timing && resumed.is_none());
         let rank = if timing {
             crate::suites::WholeRank::Landing
         } else {
             crate::suites::WholeRank::Below
         };
-        let res = crate::suites::run_whole_ranked(d, pid, &ci.suites, &tip, force, rank, &|| {
-            !d.is_shutting_down()
-        });
+        // How long the last run of this schedule that ended took.
+        let took = rows
+            .iter()
+            .find(|r| r.verdict == full::GREEN || r.verdict == full::RED)
+            .map(|r| r.finished_ms.saturating_sub(r.started_ms));
+        let running = std::cell::OnceCell::new();
+        let res = crate::suites::run_whole_told(
+            d,
+            pid,
+            &ci.suites,
+            &tip,
+            force,
+            rank,
+            &|| !d.is_shutting_down(),
+            &|| {
+                running.get_or_init(|| {
+                    crate::update_plan::scheduled_run_started(
+                        d,
+                        crate::update_plan::ScheduledRun {
+                            project: project.clone(),
+                            schedule: asked.schedule.to_string(),
+                            commit: tip.clone(),
+                            since_ms: crate::daemon::now_ms(),
+                            ends_ms: took.map(|t| started_ms.saturating_add(t)),
+                        },
+                    )
+                });
+            },
+        );
         // A stopping daemon took the run down with it: a red here is no verdict. The row stays
         // open, which is what starts the nightly again in the next daemon ([`lost_nightly`]).
         let green = res.as_ref().is_ok_and(|w| !w.red());
-        if asked.trigger == full::NIGHTLY && !green && d.is_shutting_down() {
+        if trigger == full::NIGHTLY && !green && d.is_shutting_down() {
             return Ok("cut off by a restart; it starts again with the next daemon".into());
         }
         let whole = match res {
