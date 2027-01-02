@@ -91,7 +91,8 @@ fn world() -> (Scratch, Arc<Daemon>) {
 fn nightly(d: &Arc<Daemon>) -> std::thread::JoinHandle<String> {
     let d = d.clone();
     std::thread::spawn(move || {
-        let p = d.projects().values().next().unwrap().clone();
+        let p = d.project(*d.projects().keys().next().unwrap()).unwrap();
+        let p = p.clone();
         let spec = mason_daemon::release_schedule::all_specs(&p)
             .into_iter()
             .find(|s| s.name == "nightly")
