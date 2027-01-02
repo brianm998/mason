@@ -78,7 +78,12 @@ pub(crate) fn of_commit(d: &Daemon, pid: ProjectId, fix: u64, commit: &str, how:
 /// The task numbers `text` names as `#N`; `batch #N` is a batch, not a task.
 fn named_tasks(text: &str) -> BTreeSet<u64> {
     text.match_indices('#')
-        .filter(|(at, _)| !text[..*at].trim_end().to_ascii_lowercase().ends_with("batch"))
+        .filter(|(at, _)| {
+            !text[..*at]
+                .trim_end()
+                .to_ascii_lowercase()
+                .ends_with("batch")
+        })
         .filter_map(|(at, _)| {
             let rest = &text[at + 1..];
             let end = rest
