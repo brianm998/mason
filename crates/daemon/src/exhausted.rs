@@ -288,10 +288,19 @@ fn file_fix(c: &Ctx, test: &str, base: &str, body: &str) -> Option<basecheck::Fi
             not_before: None,
         })
         .ok()?;
-    a.effects.iter().find_map(|e| match e {
-        Effect::TaskCreated { task } => Some(basecheck::Fix::Task(task.0)),
+    let task = a.effects.iter().find_map(|e| match e {
+        Effect::TaskCreated { task } => Some(task.0),
         _ => None,
-    })
+    })?;
+    // The red is at the merge base: the landing that brought that commit (#5055).
+    crate::fix_cause::of_commit(
+        &c.d,
+        c.project_id,
+        task,
+        base,
+        crate::fix_cause::How::FirstBad,
+    );
+    Some(basecheck::Fix::Task(task))
 }
 
 /// Write `fix` to the ledger entry of `test`: a new entry, or the existing one whose earlier
