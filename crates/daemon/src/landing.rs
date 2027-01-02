@@ -7682,6 +7682,34 @@ fn tampered_note(expected: &str, found: &str, dirty: &[String]) -> String {
     )
 }
 
+/// The members of a tampered batch that wrote none of the dirty files, as `status --porcelain`
+/// lists them: they are not blamed. `changed` is the files each member's commits change, `None`
+/// when they could not be read (that member is not cleared). Nobody in a batch of one, or when
+/// no dirty file says who (an extra commit alone).
+pub fn tampered_bystanders(dirty: &[String], members: &[(u64, Option<Vec<String>>)]) -> Vec<u64> {
+    let paths: Vec<&str> = dirty
+        .iter()
+        .filter_map(|l| l.trim_start().split_once(' '))
+        // A rename is `old -> new`.
+        .flat_map(|(_, p)| p.trim_start().split(" -> "))
+        .map(|p| p.trim_matches('"'))
+        .collect();
+    if members.len() < 2 || paths.is_empty() {
+        return vec![];
+    }
+    // An untracked directory is listed as `dir/`.
+    let touches = |file: &String| {
+        paths
+            .iter()
+            .any(|p| file == p || (p.ends_with('/') && file.starts_with(p)))
+    };
+    members
+        .iter()
+        .filter(|(_, files)| files.as_ref().is_some_and(|f| !f.iter().any(touches)))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// In the run id of the second build of a fold's red floor (`<prefix>-again-floor-<suite>`):
 /// a run of its own, never one kept from before.
 const FLOOR_AGAIN: &str = "-again";
@@ -9779,9 +9807,12 @@ impl Runner {
                 break $l Ok(());
             }};
         }
-        // The typed kind of a failure that is not a plain landing service failure (#2921).
-        let mut typed_fail: Option<bool> = None; // Some(true): base red, Some(false): tampered
-                                                 // A combined batch given up: why. Its members queue again and nobody is charged.
+        // Of a tampered batch: who wrote none of the dirty files.
+        let mut bystanders: Vec<u64> = vec![];
+        // The typed kind of a failure that is not a plain landing service failure (#2921):
+        // `Some(true)`: base red, `Some(false)`: tampered.
+        let mut typed_fail: Option<bool> = None;
+        // A combined batch given up: why. Its members queue again and nobody is charged.
         let mut dissolved: Option<String> = None;
         let outcome: Result<(), String> = 'outer: loop {
             if d.is_shutting_down() {
@@ -13972,6 +14003,18 @@ impl Runner {
                 })) => {
                     // A suite did it, not necessarily a task: nobody is blamed, the owner sees it.
                     typed_fail = Some(false);
+                    let members: Vec<(u64, Option<Vec<String>>)> = active
+                        .iter()
+                        .map(|t| {
+                            let range = format!("{}...{}", asm.base_tip, t.head);
+                            let args = ["diff", "--name-only", "--no-renames", &range];
+                            let files = git::run(&p.path, &args)
+                                .ok()
+                                .map(|out| out.lines().map(str::to_string).collect());
+                            (t.id, files)
+                        })
+                        .collect();
+                    bystanders = tampered_bystanders(&dirty, &members);
                     break Err(tampered_note(&expected, &found, &dirty));
                 }
                 Ok(Ok(Finish::LocalBaseCheckedOut(path))) => {
@@ -14413,6 +14456,11 @@ impl Runner {
                         deliver(d, TaskId(*id), Verdict::Held);
                     } else {
                         let v = match typed_fail {
+                            // A batch-mate's file: this one failed outside the code, and
+                            // the automatic retry takes it up.
+                            Some(false) if bystanders.contains(id) => {
+                                Verdict::Failed(format!("a batch-mate changes the file: {why}"))
+                            }
                             Some(true) => Verdict::BaseRed(why.clone()),
                             Some(false) => Verdict::Tampered(why.clone()),
                             None => Verdict::Failed(why.clone()),

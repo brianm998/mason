@@ -5534,15 +5534,16 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         &mut on_wait,
                     );
                 }
-                // Stopped at its time limit with no failure of the task's own: what did not
-                // finish runs once, and a second stop is no result (decision 3834).
+                // Stopped at its time limit with no failure of the task's own, or only of tests
+                // still running at the kill: what did not finish runs once, and a second stop
+                // is no result (decision 3834, 4802).
                 let cut = runner
                     .cut
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&name);
                 if let (Some(cut), SuiteRun::Product { failing, .. }) = (cut, &ran) {
-                    if failing.is_empty() {
+                    if only_running_at_kill(failing, &cut.log) {
                         let (rerun, said) = cut_rerun_suite(
                             &who,
                             c,
@@ -5574,7 +5575,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                             .remove(&name);
                         match (&mut ran, second) {
                             (SuiteRun::Product { failing, .. }, Some(second))
-                                if failing.is_empty() =>
+                                if only_running_at_kill(failing, &second.log) =>
                             {
                                 return c.fail_cause(
                                     FailCause::CheckNoResult,

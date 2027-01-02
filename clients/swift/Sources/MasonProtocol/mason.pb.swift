@@ -3997,7 +3997,7 @@ public nonisolated struct Mason_V1_CardWait: Sendable {
   /// The tasks still waited for.
   public var tasks: [UInt64] = []
 
-  /// "answered: option 1, waits for #4554 to land".
+  /// The line the card shows: "Option 1 chosen, waits for #4554 to land".
   public var text: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -6736,6 +6736,10 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
   /// The base branch already has a workflow that runs on its pushes or on pull requests (a
   /// release-only one does not count).
   public var hasWorkflow_p: Bool = false
+
+  /// "full run green on 5 of the last 7 nights", one per full-run schedule that has run at night
+  /// (named when there are several). Shown under the full run's line.
+  public var fullNights: [String] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -21512,7 +21516,7 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CiStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{1}line\0\u{1}url\0\u{1}sha\0\u{3}since_ms\0\u{3}full_state\0\u{3}full_url\0\u{3}full_sha\0\u{3}full_since_ms\0\u{3}full_behind\0\u{3}full_running\0\u{3}full_line\0\u{1}setup\0\u{3}has_workflow\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{1}line\0\u{1}url\0\u{1}sha\0\u{3}since_ms\0\u{3}full_state\0\u{3}full_url\0\u{3}full_sha\0\u{3}full_since_ms\0\u{3}full_behind\0\u{3}full_running\0\u{3}full_line\0\u{1}setup\0\u{3}has_workflow\0\u{3}full_nights\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -21534,6 +21538,7 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
       case 12: try { try decoder.decodeSingularStringField(value: &self.fullLine) }()
       case 13: try { try decoder.decodeSingularEnumField(value: &self.setup) }()
       case 14: try { try decoder.decodeSingularBoolField(value: &self.hasWorkflow_p) }()
+      case 15: try { try decoder.decodeRepeatedStringField(value: &self.fullNights) }()
       default: break
       }
     }
@@ -21582,6 +21587,9 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
     if self.hasWorkflow_p != false {
       try visitor.visitSingularBoolField(value: self.hasWorkflow_p, fieldNumber: 14)
     }
+    if !self.fullNights.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.fullNights, fieldNumber: 15)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -21600,6 +21608,7 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
     if lhs.fullLine != rhs.fullLine {return false}
     if lhs.setup != rhs.setup {return false}
     if lhs.hasWorkflow_p != rhs.hasWorkflow_p {return false}
+    if lhs.fullNights != rhs.fullNights {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

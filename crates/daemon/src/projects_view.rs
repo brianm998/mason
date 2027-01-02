@@ -500,6 +500,7 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
         full_line,
         setup: setup.into(),
         has_workflow: repo.has_workflow,
+        full_nights: vec![],
     };
     // MASON's own full test (no CI run to read) keeps its warning on the run's row.
     if out.full_state.is_empty() {
@@ -520,6 +521,7 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
         }
     }
     own_full_red(d, p, &mut out);
+    out.full_nights = full_nights(d, p);
     follow_verdict(d, p, &push_state, &mut out);
     say_goes_on(d, p, &mut out);
     if !watch_off {
@@ -581,6 +583,28 @@ fn own_full_red(d: &Daemon, p: &crate::config::ProjectCfg, card: &mut CiStatus) 
         );
         return;
     }
+}
+
+/// How many of the last nights each full-run schedule (`ci` or `suites`) was green; named when
+/// there is more than one such line.
+fn full_nights(d: &Daemon, p: &crate::config::ProjectCfg) -> Vec<String> {
+    let lines: Vec<(String, String)> = p
+        .schedules()
+        .into_iter()
+        .filter(|s| s.kind == "ci" || s.kind == "suites")
+        .filter_map(|s| {
+            let rows = d.store.full_tests(&p.id, &s.name).unwrap_or_default();
+            Some((crate::ci_schedule::nights_line(&rows)?, s.name.clone()))
+        })
+        .collect();
+    let named = lines.len() > 1;
+    lines
+        .into_iter()
+        .map(|(line, name)| match named {
+            true => format!("{name}: {line}"),
+            false => line,
+        })
+        .collect()
 }
 
 /// A red project whose known reds have their fix says so, and that it goes on (#4343).

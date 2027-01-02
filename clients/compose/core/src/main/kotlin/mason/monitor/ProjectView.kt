@@ -109,7 +109,7 @@ data class CiCardContent(
                 age = if (c == null || c.since_ms == 0L) "" else ago((nowMs - c.since_ms) / 1000),
                 line = c?.line.orEmpty(),
                 link = c?.url?.takeIf { it.isNotEmpty() && tone != CiCardTone.NONE },
-                fullLine = fullLine(c, nowMs),
+                fullLine = (listOf(fullLine(c, nowMs)) + c?.full_nights.orEmpty()).filter { it.isNotEmpty() }.joinToString("\n"),
                 fullTone = CiCardTone.of(c?.full_state.orEmpty()),
                 fullLink = c?.full_url?.takeIf { it.isNotEmpty() },
             )
