@@ -287,38 +287,162 @@ fn the_1003_replay_holds_the_retry_and_the_card_files_the_fix_and_lands_now() {
     assert_eq!(w.rows()[0].status, "applied");
 }
 
-#[test]
-fn a_file_task_that_repeats_an_open_ticket_is_refused_and_the_card_says_which() {
-    let w = world(vec![replay_card()], "");
-    let t = w.failed_task("Trd batch waits on CI");
-    w.batch_for(&[t]);
-    // The ticket is already open.
-    let row = mason_daemon::proposals::file(
-        &w.d,
-        &mason_daemon::proposals::Filing {
-            from_task: None,
+/// The fix [`replay_card`] would file, already open and queued behind a task the owner has not
+/// approved. Says the ticket and that task.
+fn open_ticket(w: &World) -> (TaskId, TaskId) {
+    let blocker = file_task_as(&w.d, "Blocker", "not yet", false, TrustSource::Owner, true);
+    let applied =
+        w.d.emit(EventKind::TaskFiled {
             project: w.pid(),
             title: "Fix the hanging scan tests on windows".into(),
             body: "The scan tests hang.".into(),
-            evidence: "tests/scan.rs:41 the windows job hangs on the base".into(),
-            blocks_task: false,
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
             explored: false,
-            estimate: None,
-            lookback: None,
-        },
-    )
-    .unwrap();
-    w.start(t).unwrap();
-    wait_for("the card", 180, || {
-        w.rows().iter().any(|r| r.status == "pending")
-    });
-    let err = w.answer(t, "1").unwrap_err();
-    assert!(
-        err.1.contains(&format!("duplicate of #{}", row.task.0)),
-        "{err:?}"
+            proposed: false,
+            blockers: vec![blocker],
+            not_before: None,
+        })
+        .unwrap();
+    let ticket = applied
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .unwrap();
+    (ticket, blocker)
+}
+
+/// A pending cause card over `tasks`, stored as a session's submission would be.
+fn cause_card(w: &World, tasks: &[TaskId], options: Value) {
+    let a = json!({"summary": "The scan tests hang.", "cause": "code_defect",
+        "evidence_lines": ["tests/scan.rs:41 hangs"], "options": options,
+        "kind": "cause", "cause_key": "sig:scratch:test", "project": "scratch",
+        "tasks": tasks.iter().map(|t| t.0).collect::<Vec<_>>()});
+    diagcause::record_cause(&w.d, tasks[0], a).expect("a row");
+    assert_eq!(w.rows()[0].status, "pending");
+}
+
+/// `(task, blocker, stored follow-up action)` of each wait.
+fn waits(w: &World) -> Vec<(u64, u64, String)> {
+    let mut v: Vec<(u64, u64, String)> =
+        w.d.store
+            .diagnosis_waits()
+            .unwrap()
+            .into_iter()
+            .map(|(t, b, then)| {
+                let then: Value = then
+                    .and_then(|x| serde_json::from_str(&x).ok())
+                    .unwrap_or_default();
+                (t, b, then["action"].as_str().unwrap_or("").to_string())
+            })
+            .collect();
+    v.sort();
+    v
+}
+
+fn file_scan_fix() -> Value {
+    replay_card()["options"][0]["actions"][0].clone()
+}
+
+#[test]
+fn a_duplicate_file_task_on_a_cause_card_waits_for_the_ticket_and_then_retries_each_task() {
+    let w = world(vec![], "");
+    let a = w.failed_task("First rejected");
+    let b = w.failed_task("Second rejected");
+    let (ticket, blocker) = open_ticket(&w);
+    cause_card(
+        &w,
+        &[a, b],
+        json!([
+            {"label": "File it, then retry", "recommended": true, "actions": [
+                file_scan_fix(), {"action": "retry", "note": "again"}]},
+            {"label": "Cancel", "recommended": false, "action": "cancel"}]),
     );
-    assert_eq!(w.rows()[0].status, "pending", "nothing was applied");
-    assert!(w.d.store.debts(Some(t.0), false).unwrap().is_empty());
+    let before = w.d.world().unwrap().tasks.len();
+    w.answer(a, "1").unwrap();
+    assert_eq!(w.d.world().unwrap().tasks.len(), before, "nothing filed");
+    assert_eq!(w.rows()[0].status, "applied");
+    assert_eq!(
+        waits(&w),
+        [
+            (a.0, ticket.0, "retry".to_string()),
+            (b.0, ticket.0, "retry".to_string())
+        ]
+    );
+    assert_eq!(w.retries(a, false) + w.retries(b, false), 0, "not yet");
+    // The ticket lands: each task is retried.
+    std::fs::remove_file(w.s.origin.join("hooks/pre-receive")).unwrap();
+    w.d.emit(EventKind::Approved { task: blocker }).unwrap();
+    wait_for("the ticket to land and the retries", 180, || {
+        diagcause::pass_waits(&w.d);
+        w.retries(a, false) >= 1 && w.retries(b, false) >= 1
+    });
+    assert_eq!(task_of(&w.d, ticket).state, State::Landed);
+}
+
+#[test]
+fn an_action_that_names_one_task_leaves_the_other_alone() {
+    let w = world(vec![], "");
+    let a = w.failed_task("First rejected");
+    let b = w.failed_task("Second rejected");
+    // A lone retry would be applied by itself; one that leaves a task out is the owner's.
+    cause_card(
+        &w,
+        &[a, b],
+        json!([
+            {"label": "Retry the first only", "recommended": true, "action": "retry",
+             "note": "again", "tasks": [a.0]},
+            {"label": "Cancel", "recommended": false, "action": "cancel"}]),
+    );
+    assert!(
+        diagcause::held(&w.d, b.0),
+        "the task left out is not retried"
+    );
+    w.answer(a, "1").unwrap();
+    assert_eq!(w.retries(a, false), 1);
+    assert_eq!(w.retries(b, false) + w.retries(b, true), 0);
+    assert_eq!(task_of(&w.d, b).state, State::Failed);
+    assert!(waits(&w).is_empty());
+}
+
+#[test]
+fn land_now_after_a_duplicate_file_task_records_a_debt_only_when_the_owner_picks_it() {
+    let w = world(vec![], "");
+    let a = w.failed_task("First rejected");
+    let b = w.failed_task("Second rejected");
+    let (ticket, _) = open_ticket(&w);
+    cause_card(
+        &w,
+        &[a, b],
+        json!([
+            {"label": "File it, then land the first", "recommended": true, "actions": [
+                file_scan_fix(),
+                {"action": "land_now", "reason": "the CI hangs on the base too", "tasks": [a.0]}]},
+            {"label": "Cancel", "recommended": false, "action": "cancel"}]),
+    );
+    let debts = |t: TaskId| w.d.store.debts(Some(t.0), false).unwrap().len();
+    assert_eq!(debts(a) + debts(b), 0, "nothing before the answer");
+    w.answer(a, "1").unwrap();
+    assert_eq!((debts(a), debts(b)), (1, 0));
+    // The landed task does not wait; the other waits for the ticket, with nothing held after it.
+    assert_eq!(waits(&w), [(b.0, ticket.0, String::new())]);
+}
+
+#[test]
+fn a_session_that_names_a_task_off_its_card_is_refused() {
+    let mut card = replay_card();
+    card["options"][1]["tasks"] = json!([999]);
+    let w = world(vec![card], "");
+    let t = w.failed_task("Trd batch waits on CI");
+    w.batch_for(&[t]);
+    w.start(t).unwrap();
+    wait_for("the row with no verdict", 180, || {
+        w.rows().iter().any(|r| r.status == "none")
+    });
+    assert!(w.rows().iter().all(|r| r.status != "pending"), "no card");
 }
 
 #[test]

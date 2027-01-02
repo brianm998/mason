@@ -280,6 +280,7 @@ fn wait_for_grant(link: &mut dyn Link, body: Value) -> Result<Grant, Acquire> {
 
 /// Queue for `uses`, wait for the grant, and take the kernel locks ourselves
 /// (they die with us). Returns the lease id and the held locks.
+#[allow(clippy::too_many_arguments)]
 fn acquire(
     d: &Daemon,
     uses: &BTreeMap<String, u32>,
@@ -288,9 +289,11 @@ fn acquire(
     outside: Option<&OutsideArgs>,
     cmd: &[String],
     origin: &str,
+    quiet: bool,
 ) -> Result<(u64, mason_resources::Held, mason_daemon::watch::Thresholds), Acquire> {
     let mut body = json!({"uses": uses, "label": label, "task": task, "pid": std::process::id()});
     body["origin"] = json!(origin);
+    body["quiet"] = json!(quiet);
     // The command and where it runs, so the daemon can estimate it from earlier runs (s400).
     body["cmd"] = json!(cmd);
     body["cwd"] = json!(cwd());
@@ -373,6 +376,13 @@ fn release_lease(d: &Daemon, id: u64, body: &Value) -> Option<String> {
     if said.as_ref().is_some_and(|v| v["stale_epoch"] == true) {
         // The daemon restarted while this command ran: its lease went with the old daemon.
         eprintln!("mason: the daemon restarted while this ran; its lease was already released");
+    }
+    for note in said
+        .iter()
+        .flat_map(|v| v["shared"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+    {
+        eprintln!("mason: {note}");
     }
     let stopped = said
         .as_ref()
@@ -496,6 +506,7 @@ pub fn run(
     cmd: &[String],
     outside: Option<&OutsideArgs>,
     origin: Option<String>,
+    quiet: bool,
 ) -> Result<i32, String> {
     // A run made by a task's agent (MASON_TASK is in the step environment) is
     // that task's pipeline work; without it, it is a person's. Another
@@ -520,7 +531,7 @@ pub fn run(
             Err(e) => Err(format!("cannot run `{}`: {e}", cmd[0])),
         };
     }
-    let opened = acquire(d, &uses, &label, task, outside, cmd, &origin);
+    let opened = acquire(d, &uses, &label, task, outside, cmd, &origin, quiet);
     after_open(opened, |(id, held, th)| {
         run_granted(d, id, held, th, cmd, task, outer.as_deref(), &uses)
     })
@@ -657,7 +668,8 @@ pub fn hold(
     outside: &OutsideArgs,
 ) -> Result<(), String> {
     use std::io::{Read, Write};
-    let (id, held, _) = acquire(d, &uses, label, None, Some(outside), &[], &outside.pipeline)
+    let pipeline = &outside.pipeline;
+    let (id, held, _) = acquire(d, &uses, label, None, Some(outside), &[], pipeline, false)
         .map_err(Acquire::text)?;
     println!("granted");
     let _ = std::io::stdout().flush();

@@ -34,7 +34,7 @@
 //! mason triage list | review <id> (--agree | --disagree)
 //! mason status [--json] [--watch]
 //! mason hosts [--json]
-//! mason run --needs compile[=N],... [--exclusive] [--label L] [--origin O] -- <cmd>...
+//! mason run --needs compile[=N],... [--exclusive [--quiet]] [--label L] [--origin O] -- <cmd>...
 //! mason check [--explain] [--base REF] [--paths P...] [--suite S...] [--dir D] [--json]
 //! mason narrowing replay [--since 7d] [--project P] [--json]
 //! mason hold --needs R[,R...] [--exclusive] --pipeline NAME --label L [--pid P]
@@ -270,7 +270,7 @@ mason: command-line client for the MASON pipeline
   mason adopt [--id ID] [--base B] [--test CMD]   register a project that already has .mason/ (never writes it)
   mason remote setup --project P [--runs-on L]   write .github/workflows/mason-run.yml on a mason/setup-remote branch (nothing pushed)
   mason remove [--yes] [--id ID]      delete the project file, .mason/ and the Filing notes (lists first without --yes)
-  mason run --needs compile[=N],... [--exclusive] [--label L] [--origin O] -- <cmd>...
+  mason run --needs compile[=N],... [--exclusive [--quiet]] [--label L] [--origin O] -- <cmd>...
                                       queue for the pipeline's resources, ahead of its work; exits 78
                                       without running <cmd> when this Mac only coordinates ([nodes]
                                       coordinator_only) and a class it needs has limit 0
@@ -1198,6 +1198,10 @@ fn main() {
         if a.flag("--exclusive") {
             uses.insert("exclusive".into(), 1);
         }
+        let quiet = a.flag("--quiet");
+        if quiet && !uses.contains_key("exclusive") {
+            die("--quiet goes with --exclusive");
+        }
         let label = a.opt("--label");
         let origin = a.opt("--origin");
         let outside = outside_args(&mut a);
@@ -1206,7 +1210,7 @@ fn main() {
             die("give the command after `--`: mason run --needs compile -- cargo build")
         });
         exit(
-            resources::run(&d, uses, label, &command, outside.as_ref(), origin)
+            resources::run(&d, uses, label, &command, outside.as_ref(), origin, quiet)
                 .unwrap_or_else(|e| die(&e)),
         );
     }

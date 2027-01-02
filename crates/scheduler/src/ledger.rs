@@ -31,6 +31,7 @@ pub struct Ledger {
     last_grant: BTreeMap<String, u64>,
     last_any_grant: Option<u64>,
     exclusive_max_wait_ms: Option<u64>,
+    exclusive_landing_wait_ms: Option<u64>,
     pool_reserve_max_ms: Option<u64>,
     age_step_ms: Option<u64>,
     interactive_share_pct: Option<u32>,
@@ -177,6 +178,21 @@ impl Ledger {
     }
 
     /// The caller's latest disk reading against its floor, used by every plan after this.
+    /// See [`World::exclusive_landing_wait`].
+    pub fn set_exclusive_landing_wait(&mut self, ms: Option<u64>) {
+        self.exclusive_landing_wait_ms = ms;
+    }
+
+    /// Say that request or holder `id` needs a quiet machine.
+    pub fn set_quiet(&mut self, id: u64) {
+        if let Some(r) = self.waiting.iter_mut().find(|r| r.id == id) {
+            r.needs.quiet = true;
+        }
+        if let Some(h) = self.holders.iter_mut().find(|h| h.id == id) {
+            h.needs.quiet = true;
+        }
+    }
+
     pub fn set_disk(&mut self, disk: Option<DiskGate>) {
         self.disk = disk;
     }
@@ -374,6 +390,7 @@ impl Ledger {
                 thermal: self.thermal,
                 heat_ceiling: self.heat_ceiling,
                 exclusive_max_wait: self.exclusive_max_wait_ms,
+                exclusive_landing_wait: self.exclusive_landing_wait_ms,
                 pool_reserve_max: self.pool_reserve_max_ms,
                 age_step: self.age_step_ms,
                 interactive_share_pct: self.interactive_share_pct,
@@ -560,6 +577,7 @@ impl Ledger {
                 thermal: self.thermal,
                 heat_ceiling: self.heat_ceiling,
                 exclusive_max_wait: self.exclusive_max_wait_ms,
+                exclusive_landing_wait: self.exclusive_landing_wait_ms,
                 pool_reserve_max: self.pool_reserve_max_ms,
                 age_step: self.age_step_ms,
                 interactive_share_pct: self.interactive_share_pct,

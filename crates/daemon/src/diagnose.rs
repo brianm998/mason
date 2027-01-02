@@ -323,8 +323,9 @@ impl Drop for RunMark {
 }
 
 /// The keys an option's action carries.
-const ACTION_KEYS: [&str; 25] = [
+const ACTION_KEYS: [&str; 26] = [
     "action",
+    "tasks",
     "step",
     "note",
     "reason",
@@ -1190,6 +1191,7 @@ fn diagnose(
         });
         let v = Some(validator);
         let contract = ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), v);
+        contract.set_card_tasks(vec![task.0]);
         crate::statetools::attach(&contract, d);
         let key = format!("t{}r{}diag{}{tag}", task.0, run.0, so_far);
         let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
@@ -1641,7 +1643,7 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
 }
 
 /// The task number a `duplicate of #N` refusal names.
-fn duplicate_in(why: &str) -> Option<u64> {
+pub(crate) fn duplicate_in(why: &str) -> Option<u64> {
     let i = why.find(crate::proposals::DUPLICATE_OF)?;
     why[i + crate::proposals::DUPLICATE_OF.len()..]
         .split(|c: char| !c.is_ascii_digit())
@@ -1881,7 +1883,7 @@ pub fn apply_args_by(
         ),
         "file_task" => match crate::diagcause::file_task(d, task, a, by == Some(Actor::Owner)) {
             // The ticket exists already: wait on it instead, and let the rest of the option run.
-            Err(why) => match duplicate_in(&why).filter(|_| a["keep_refusal"] != true) {
+            Err(why) => match duplicate_in(&why) {
                 Some(n) => {
                     let mut wait = json!({"task": n});
                     wait["diagnosis"] = a["diagnosis"].clone();

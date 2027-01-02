@@ -21,7 +21,8 @@
 //! A cause is keyed by `sig:<project>:<signature>`, `batch:<project>:<id>` or `burst:...`. While
 //! a session runs or its card is open, later failures with that key join the card instead of
 //! starting another session. The card is stored on one diagnosis row (`args.kind = "cause"`,
-//! `args.tasks` the tasks it speaks for) and acts on every task it lists. At most
+//! `args.tasks` the tasks it speaks for) and acts on every task it lists, except that an action
+//! with its own `tasks` list acts only on those (task 5016). At most
 //! [`CAUSE_PER_DAY`] cause-keyed diagnoses per project per day, a session without a verdict counted,
 //! and each challenge of a card (`crate::challenge`, task 2272) counted with them.
 //!
@@ -550,7 +551,10 @@ pub fn prompt(
          names the file or log lines), `land_now` (`reason`; the owner's Land now, which records a \
          debt; allowed only when every one of the task's own suites is green or the same on the \
          base), `wait_for` (`task`: an open task that covers the cause) or `open_session` \
-         (`where`: `task` or `base`, and a `brief`).\n\n\
+         (`where`: `task` or `base`, and a `brief`). An action may carry `tasks` (a list of the \
+         card's task numbers, e.g. [12]) and applies only to them; left out, it applies to every \
+         task on the card. A number not on the card is refused when you submit. An option that \
+         says \"without #N\" must name the other tasks.\n\n\
          In the summary:\n\
          1. name the cause, saying what changed and where, with the evidence lines;\n\
          2. say whether the same failure is on the base (a job marked `[same on the base]` is);\n\
@@ -1007,7 +1011,7 @@ pub fn held(d: &Daemon, task: u64) -> bool {
     let ttl = d.cfg.health.cause_hold_ttl_h;
     pending_causes(d).into_iter().any(|(r, a)| {
         tasks_of(&r).contains(&task)
-            && holds_retry(&a)
+            && (holds_retry(&a) || !recommended_covers(&a, task))
             && crate::owner_wait::cause_holds(r.at_ms, now, ttl)
     })
 }
@@ -1348,6 +1352,7 @@ fn run_slowdown(
         let contract =
             ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
         contract.set_task_less();
+        contract.set_card_tasks(vec![f.task]);
         crate::statetools::attach(&contract, d);
         let sock = format!("slow{}-{now}{again}", f.id);
         if contract
@@ -1902,6 +1907,7 @@ fn run_cause(
                 Box::new(NoChecks),
                 Some(validator),
             );
+            contract.set_card_tasks(tasks.clone());
             crate::statetools::attach(&contract, d);
             let again = if n == 0 {
                 String::new()
@@ -2144,11 +2150,9 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u6
         })
         .unwrap_or_default();
     let mut refused = vec![];
-    if has_action(&a, "land_now") {
-        for t in &tasks {
-            if let Err(e) = land_now_check(d, *t, &same) {
-                refused.push(format!("#{t}: {e}"));
-            }
+    for t in land_now_targets(&a, &tasks) {
+        if let Err(e) = land_now_check(d, t, &same) {
+            refused.push(format!("#{t}: {e}"));
         }
     }
     if !refused.is_empty() {
@@ -2198,8 +2202,11 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u6
         no_code_change: rec_args["no_code_change"].as_bool().unwrap_or(false),
         applied_recently: recent,
         auto_retry_pending: crate::autoretry::pending(d, t),
-        // An option the owner acts on is never applied by itself (task 2511).
-        card_only: challenged || crate::diagnose::recommended_who(&a).owner_acts(),
+        // An option the owner acts on is never applied by itself (task 2511), nor one that
+        // leaves a task of the card out: that task would lose its card with nothing done.
+        card_only: challenged
+            || crate::diagnose::recommended_who(&a).owner_acts()
+            || !tasks.iter().all(|t| recommended_covers(&a, *t)),
         // A cause speaks for several tasks: a repair of one branch is for the task's own session.
         repaired_before: true,
         red_base_safe: plan == crate::diagnose::RedBase::Whole,
@@ -2269,16 +2276,44 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u6
     Some(id)
 }
 
-/// Whether any option of the card holds this action.
-fn has_action(a: &Value, name: &str) -> bool {
-    a["options"].as_array().into_iter().flatten().any(|o| {
-        o["action"].as_str() == Some(name)
-            || o["actions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|x| x["action"].as_str() == Some(name))
-    })
+/// The tasks of `tasks` an action applies to: those its `tasks` names, or all of them when it
+/// names none.
+pub fn action_tasks(act: &Value, tasks: &[u64]) -> Vec<u64> {
+    match act["tasks"].as_array().filter(|l| !l.is_empty()) {
+        Some(named) => tasks
+            .iter()
+            .copied()
+            .filter(|t| named.iter().any(|n| n.as_u64() == Some(*t)))
+            .collect(),
+        None => tasks.to_vec(),
+    }
+}
+
+/// The tasks that a `land_now` of any option of the card would apply to.
+fn land_now_targets(a: &Value, tasks: &[u64]) -> Vec<u64> {
+    let acts: Vec<&Value> = a["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|o| match o["actions"].as_array() {
+            Some(l) => l.iter().collect(),
+            None => vec![o],
+        })
+        .filter(|x| x["action"] == "land_now")
+        .collect();
+    tasks
+        .iter()
+        .copied()
+        .filter(|t| acts.iter().any(|x| action_tasks(x, &[*t]) == [*t]))
+        .collect()
+}
+
+/// Whether any action of the card's recommended option applies to `task`.
+fn recommended_covers(a: &Value, task: u64) -> bool {
+    let (verdict, args) = crate::diagnose::recommended(a);
+    actions_of(&verdict, &args)
+        .iter()
+        .any(|x| action_tasks(x, &[task]) == [task])
 }
 
 /// The suites that are red for a task by its own failure.
@@ -2312,9 +2347,12 @@ fn actions_of(verdict: &str, args: &Value) -> Vec<Value> {
     vec![a]
 }
 
-/// Do what a cause card says for every task it lists. `file_task` and `open_session` happen once;
-/// the others for each task. Land now is checked for every task before anything is done, so a
-/// refusal changes nothing.
+/// Do what a cause card says. Each action applies to the tasks its `tasks` names, else to every
+/// task the card lists; `file_task` and `open_session` happen once. Land now is checked for every
+/// task it applies to before anything is done, so a refusal changes nothing. A `file_task` that
+/// duplicates an open ticket files nothing: its tasks wait for that ticket, and a later `retry` or
+/// `explore` of theirs is held until it lands (task 5016). A task that a later `land_now` lands
+/// does not wait.
 pub fn apply_all(
     d: &Arc<Daemon>,
     row: &DiagnosisRow,
@@ -2336,64 +2374,134 @@ pub fn apply_all(
                 .collect()
         })
         .unwrap_or_default();
-    if acts.iter().any(|x| x["action"] == "land_now") {
-        for t in tasks {
-            land_now_check(d, *t, &same).map_err(|e| format!("#{t}: {e}"))?;
-        }
-    }
-    let primary = tasks.first().copied().unwrap_or(row.task);
-    let mut said: Vec<String> = vec![];
-    let mut filed: Option<u64> = None;
-    let held = held_after_wait(&acts);
-    for (i, act) in acts.iter().enumerate() {
-        let name = act["action"].as_str().unwrap_or("none").to_string();
-        // The retry after a `wait_for` is stored with the wait, not applied now (#2744).
-        if held.as_ref().is_some_and(|h| h.0 == i) {
-            continue;
-        }
-        let mut act = act.clone();
-        act["diagnosis"] = json!(row.id);
-        if name == "wait_for" {
-            if let Some((_, then)) = &held {
-                act["then"] = then.clone();
+    let targets: Vec<Vec<u64>> = acts.iter().map(|x| action_tasks(x, tasks)).collect();
+    let name_of = |i: usize| acts[i]["action"].as_str().unwrap_or("none");
+    for (i, of) in targets.iter().enumerate() {
+        if name_of(i) == "land_now" {
+            for t in of {
+                land_now_check(d, *t, &same).map_err(|e| format!("#{t}: {e}"))?;
             }
         }
+    }
+    // The retry after a `wait_for` is stored with the wait, not applied now (#2744): which
+    // action of which task is held, and what the task's wait carries.
+    let mut skip: Vec<(u64, usize)> = vec![];
+    let mut thens: Vec<(u64, Value)> = vec![];
+    for t in tasks {
+        let mine: Vec<usize> = (0..acts.len())
+            .filter(|i| targets[*i].contains(t))
+            .collect();
+        let list: Vec<Value> = mine.iter().map(|i| acts[*i].clone()).collect();
+        if let Some((j, then)) = held_after_wait(&list) {
+            skip.push((*t, mine[j]));
+            thens.push((*t, then));
+        }
+    }
+    let mut said: Vec<String> = vec![];
+    let mut filed: Option<u64> = None;
+    for (i, act) in acts.iter().enumerate() {
+        let name = name_of(i).to_string();
+        let mut act = act.clone();
+        act["diagnosis"] = json!(row.id);
         // On a slowdown card `close` is the false alarm: it closes the finding, not a task.
         if name == "close" && a["slowdown"].is_object() {
             said.push(close_slowdown(d, &a, &act).map_err(|why| partial(&said, &acts, i, &why))?);
             continue;
         }
+        if targets[i].is_empty() {
+            let why = format!("{name} names no task of this card");
+            return Err(partial(&said, &acts, i, &why));
+        }
         // A wait that names no task waits for the task filed just before it.
         if name == "wait_for" && act["task"].is_null() {
             act["task"] = json!(filed);
         }
-        if matches!(name.as_str(), "file_task" | "open_session") {
+        if name == "open_session" {
+            let out = crate::diagnose::apply_args_by(d, targets[i][0], &name, &act, by)
+                .map_err(|why| partial(&said, &acts, i, &why))?;
+            said.push(out);
+            continue;
+        }
+        if name == "file_task" {
             // A fix the same option waits on blocks the waiting task: it is filed as a blocker,
             // not as an ordinary proposal that waits for the owner unseen.
-            if name == "file_task"
-                && acts
-                    .iter()
-                    .any(|x| x["action"] == "wait_for" && x["task"].is_null())
+            if acts
+                .iter()
+                .any(|x| x["action"] == "wait_for" && x["task"].is_null())
             {
                 act["blocks_task"] = json!(true);
             }
-            // A cause card keeps its refusal of a duplicate filing (the card names the ticket).
-            act["keep_refusal"] = json!(true);
-            let out = crate::diagnose::apply_args_by(d, primary, &name, &act, by)
-                .map_err(|why| partial(&said, &acts, i, &why))?;
-            if name == "file_task" {
-                filed = filed_number(&out);
+            let owner = by == Some(crate::attention::Actor::Owner);
+            let why = match file_task(d, targets[i][0], &act, owner) {
+                Ok(out) => {
+                    filed = filed_number(&out);
+                    said.push(out);
+                    continue;
+                }
+                Err(why) => why,
+            };
+            let Some(n) = crate::diagnose::duplicate_in(&why) else {
+                return Err(partial(&said, &acts, i, &why));
+            };
+            filed = Some(n);
+            let mut oks = vec![];
+            let mut errs = vec![];
+            for t in &targets[i] {
+                let later = |names: &[&str]| {
+                    (i + 1..acts.len())
+                        .find(|j| targets[*j].contains(t) && names.contains(&name_of(*j)))
+                };
+                if later(&["land_now"]).is_some() {
+                    oks.push(format!("#{t}: lands now, so it does not wait"));
+                    continue;
+                }
+                let stored = thens.iter().find(|x| x.0 == *t).map(|x| x.1.clone());
+                let next = later(&["retry", "explore"]).filter(|_| stored.is_none());
+                let mut wait = json!({"task": n, "diagnosis": row.id});
+                if let Some(then) = stored.or_else(|| next.map(|j| then_of(&acts[j]))) {
+                    wait["then"] = then;
+                }
+                match wait_for_by(d, *t, &wait, by) {
+                    Ok(out) => {
+                        oks.push(format!("#{t}: {out}"));
+                        skip.extend(next.map(|j| (*t, j)));
+                    }
+                    Err(e) => errs.push(format!("#{t}: waiting on #{n} failed: {e}")),
+                }
             }
-            said.push(out);
+            if oks.is_empty() {
+                let why = format!("{why}; {}", errs.join("; "));
+                return Err(partial(&said, &acts, i, &why));
+            }
+            said.push(format!(
+                "#{n} already covers it; not filed ({})",
+                oks.join("; ")
+            ));
+            if !errs.is_empty() {
+                said.push(format!("not done: {}", errs.join("; ")));
+            }
             continue;
         }
         let mut oks = vec![];
         let mut errs = vec![];
-        for t in tasks {
+        for t in &targets[i] {
+            if skip.contains(&(*t, i)) {
+                continue;
+            }
+            let mut act = act.clone();
+            if name == "wait_for" {
+                if let Some((_, then)) = thens.iter().find(|x| x.0 == *t) {
+                    act["then"] = then.clone();
+                }
+            }
             match crate::diagnose::apply_args_by(d, *t, &name, &act, by) {
                 Ok(s) => oks.push(format!("#{t}: {s}")),
                 Err(e) => errs.push(format!("#{t}: {e}")),
             }
+        }
+        // Held for every task it applies to: nothing ran, and nothing failed.
+        if oks.is_empty() && errs.is_empty() {
+            continue;
         }
         if oks.is_empty() {
             return Err(partial(&said, &acts, i, &errs.join("; ")));
@@ -2502,7 +2610,7 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value, owner: bool) -> Result<S
         // The facts the option cites: the card's own evidence lines.
         diag.and_then(|id| {
             d.store
-                .diagnoses(Some(task))
+                .diagnoses(None)
                 .ok()?
                 .into_iter()
                 .find(|r| r.id == id)
@@ -2679,13 +2787,18 @@ pub fn held_after_wait(acts: &[Value]) -> Option<(usize, Value)> {
         + acts[w + 1..]
             .iter()
             .position(|x| matches!(name(x).as_str(), "retry" | "explore"))?;
-    let mut then = json!({"action": name(&acts[i])});
+    Some((i, then_of(&acts[i])))
+}
+
+/// What a wait stores of the `retry` or `explore` it holds.
+fn then_of(act: &Value) -> Value {
+    let mut then = json!({"action": act["action"].as_str().unwrap_or("")});
     for k in ["step", "note", "reason"] {
-        if let Some(v) = acts[i][k].as_str().filter(|v| !v.trim().is_empty()) {
+        if let Some(v) = act[k].as_str().filter(|v| !v.trim().is_empty()) {
             then[k] = json!(v);
         }
     }
-    Some((i, then))
+    then
 }
 
 /// ", then retries from <step> with the note" for a stored `then` (empty without one).
@@ -2765,6 +2878,21 @@ pub fn waits_of(o: &Value) -> Vec<u64> {
         .filter(|a| a["action"] == "wait_for")
         .filter_map(|a| a["task"].as_u64())
         .collect()
+}
+
+/// The `tasks` of the option's waits for `on`; `None` when one of them names none.
+fn waited_for(o: &Value, on: &[u64]) -> Option<Value> {
+    let waits: Vec<&Value> = match o["actions"].as_array().filter(|l| !l.is_empty()) {
+        Some(l) => l.iter().collect(),
+        None => vec![o],
+    };
+    let mut out: Vec<Value> = vec![];
+    for w in waits.iter().filter(|a| {
+        a["action"] == "wait_for" && a["task"].as_u64().is_some_and(|n| on.contains(&n))
+    }) {
+        out.extend(w["tasks"].as_array().filter(|l| !l.is_empty())?.clone());
+    }
+    Some(json!(out))
 }
 
 /// An option of a diagnosis card with each `wait_for` made right for its target's state now
@@ -2862,6 +2990,9 @@ pub fn fix_waits(
             });
             if let Some(s) = &step {
                 r["step"] = json!(s);
+            }
+            if let Some(tasks) = waited_for(o, &landed) {
+                r["tasks"] = tasks;
             }
             kept.push(r);
             retried = true;
