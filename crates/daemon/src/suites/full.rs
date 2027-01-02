@@ -165,6 +165,21 @@ pub fn run_whole_ranked(
     rank: WholeRank,
     alive: &dyn Fn() -> bool,
 ) -> Result<Whole, String> {
+    run_whole_told(d, pid, names, at, force, rank, alive, &|| {})
+}
+
+/// [`run_whole_ranked`], which calls `started` once it holds its slots and has suites to run.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_whole_told(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    names: &[String],
+    at: &str,
+    force: bool,
+    rank: WholeRank,
+    alive: &dyn Fn() -> bool,
+    started: &dyn Fn(),
+) -> Result<Whole, String> {
     let p = d.project(pid).ok_or("its project is gone")?.clone();
     let def = d.current_def(pid);
     let names: Vec<String> = if names.is_empty() {
@@ -225,7 +240,8 @@ pub fn run_whole_ranked(
     if todo.is_empty() {
         return Ok(out);
     }
-    let dir = d.cfg.task_dir(0).join(format!("full-{}", p.id));
+    started();
+    let dir = full_dir(d, &p.id);
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
     // A step host outlives its daemon (#4856). One an earlier daemon left running in this
@@ -362,6 +378,29 @@ pub fn run_whole_ranked(
         return Err(why);
     }
     Ok(out)
+}
+
+/// Where a project's full test keeps its checkout (`wt`), logs and run records.
+fn full_dir(d: &Daemon, project: &str) -> std::path::PathBuf {
+    d.cfg.task_dir(0).join(format!("full-{project}"))
+}
+
+/// Would a daemon that takes over now find the full test of `commit` again and go on with it:
+/// its checkout stands at that commit, with a step host that still has its run (running or
+/// ended) or a run still out elsewhere.
+pub(crate) fn full_run_survives(d: &Daemon, project: &str, commit: &str) -> bool {
+    use mason_step_host::registry::{HostState, Registry};
+    let dir = full_dir(d, project);
+    if !git::run(&dir.join("wt"), &["rev-parse", "HEAD"]).is_ok_and(|h| h.trim() == commit) {
+        return false;
+    }
+    let prefixes = full_host_prefixes(project);
+    Registry::new(d.cfg.hosts_dir())
+        .scan_where(|id| prefixes.iter().any(|p| id.starts_with(p.as_str())))
+        .unwrap_or_default()
+        .iter()
+        .any(|h| h.state != HostState::Lost)
+        || !crate::remote::live_run_refs(&[dir]).is_empty()
 }
 
 /// What the ids of a project's full-test step hosts start with: first attempts and reruns.
