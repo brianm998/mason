@@ -1119,7 +1119,38 @@ fn own_slot_wait(
 }
 
 /// Per waiting task: its holders' grant times and the waiting count of its class.
-pub type WaitHolders = BTreeMap<TaskId, (Vec<u64>, u32, u32, bool)>;
+/// Per waiting task: its holders' grant times, the queue depth of its class, its place in that
+/// queue, whether a check lease holds it, and the holders' ids ([`SlotHolding::id`]).
+pub type WaitHolders = BTreeMap<TaskId, (Vec<u64>, u32, u32, bool, Vec<u64>)>;
+
+/// One holder of units, for the `slot_state` tool and the health check ([`Broker::slot_view`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotHolding {
+    pub id: u64,
+    pub label: String,
+    pub task: Option<u64>,
+    /// The requester's pid; 0 when MASON knows none.
+    pub pid: u32,
+    pub units: BTreeMap<String, u32>,
+    pub held_ms: u64,
+    /// The measured time of the work, from its earlier runs.
+    pub expected_ms: Option<u64>,
+    /// A person's run, or a `mason run` that is no task's.
+    pub interactive: bool,
+    /// Where an outside lease came from (`--origin`, else its working directory).
+    pub origin: Option<String>,
+    /// MASON holds the units itself (a step, an adopted host or remote run): no pid to check.
+    pub daemon_held: bool,
+}
+
+/// One waiting request, in the order the scheduler would take them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotWaiting {
+    pub label: String,
+    pub task: Option<u64>,
+    pub units: BTreeMap<String, u32>,
+    pub waited_ms: u64,
+}
 
 struct DiskCfg {
     source: Arc<dyn DiskSource>,
@@ -3192,7 +3223,7 @@ impl Broker {
                 *depth.entry(w.class()).or_default() += 1;
             }
         }
-        let holders: BTreeMap<TaskId, (Vec<u64>, u32, u32, bool)> = waits
+        let holders: WaitHolders = waits
             .waits
             .iter()
             .filter_map(|(id, w)| {
@@ -3204,6 +3235,7 @@ impl Broker {
                             depth.get(&w.class()).copied().unwrap_or(0),
                             w.position as u32,
                             w.held_by.iter().any(|h| is_check_lease(&h.label)),
+                            w.held_by.iter().map(|h| h.id).collect(),
                         ),
                     )
                 })
@@ -6066,6 +6098,61 @@ impl Broker {
             .collect();
         out.sort_by(|a, b| b.held_ms.cmp(&a.held_ms).then(a.label.cmp(&b.label)));
         out
+    }
+
+    /// Every holder, longest held first, and every waiting request in the scheduler's order.
+    /// `now_ms` is the caller's clock.
+    pub fn slot_view(&self, now_ms: u64) -> (Vec<SlotHolding>, Vec<SlotWaiting>) {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot_at(now_ms);
+        let stepping: HashMap<u64, TaskId> = st.by_task.iter().map(|(t, id)| (*id, *t)).collect();
+        let task_of = |id: u64| {
+            st.lease_tasks
+                .get(&id)
+                .or_else(|| st.asked.get(&id))
+                .or_else(|| stepping.get(&id))
+                .map(|t| t.0)
+        };
+        let mut holders: Vec<SlotHolding> = snap
+            .holders
+            .iter()
+            .map(|h| {
+                let (pid, daemon_held) = match st.meta.get(&h.id) {
+                    Some(Meta::External { pid, .. }) => (*pid, false),
+                    Some(Meta::Task | Meta::Host { .. } | Meta::Remote { .. }) => (0, true),
+                    _ => (0, false),
+                };
+                let task = task_of(h.id);
+                let run = matches!(
+                    st.meta.get(&h.id),
+                    Some(Meta::External { pipeline: None, .. })
+                );
+                SlotHolding {
+                    id: h.id,
+                    label: h.label.clone(),
+                    task,
+                    pid,
+                    units: h.needs.amounts.clone(),
+                    held_ms: now_ms.saturating_sub(h.since),
+                    expected_ms: h.expected_ms,
+                    interactive: h.interactive || (run && task.is_none()),
+                    origin: st.origins.get(&h.id).cloned(),
+                    daemon_held,
+                }
+            })
+            .collect();
+        holders.sort_by(|a, b| b.held_ms.cmp(&a.held_ms).then(a.label.cmp(&b.label)));
+        let waiting = snap
+            .waiting
+            .iter()
+            .map(|w| SlotWaiting {
+                label: w.label.clone(),
+                task: task_of(w.id),
+                units: w.needs.amounts.clone(),
+                waited_ms: now_ms.saturating_sub(w.since),
+            })
+            .collect();
+        (holders, waiting)
     }
 
     /// What a stopped run's client says, once; taken when it releases its lease.

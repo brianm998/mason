@@ -1824,7 +1824,7 @@ pub struct HealthCfg {
     /// Minutes between checks; 0 turns the loop off (`mason health` still works).
     pub interval_m: u64,
     pub limits: mason_core::health::Limits,
-    /// A health session waiting for the owner this long is ended as timed out (s1175).
+    /// Accepted and ignored: a health session no longer waits for the owner (decision 4806).
     pub needs_owner_ttl_m: u64,
     /// Proposals a health session may file per week for MASON's own project; they do not
     /// count against `[self] per_week` (s1175).
@@ -2180,25 +2180,37 @@ pub fn load_idle_end_h(config_dir: &std::path::Path) -> Result<Option<u64>, Stri
     }
 }
 
+/// The tables of `daemon.toml` beside `[daemon]`, each read by its own parser. A table that is not
+/// here is refused as a mistyped name, and masond does not start.
+const DAEMON_TABLES: &[&str] = &[
+    "agents",
+    "coverage",
+    "debts",
+    "diagnose",
+    "exitcov",
+    "flow",
+    "health",
+    "lan",
+    "llm",
+    "newproject",
+    "node",
+    "nodes",
+    "onboarding",
+    "order",
+    "recovery",
+    "release_window",
+    "sessions",
+    "store",
+    "targets",
+    "task_budget",
+    "telemetry",
+];
+
 pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
     let mut port = None;
     for (key, item) in doc.iter() {
-        if matches!(
-            key,
-            "lan"
-                | "targets"
-                | "sessions"
-                | "onboarding"
-                | "newproject"
-                | "node"
-                | "nodes"
-                | "telemetry"
-                | "recovery"
-                | "llm"
-                | "debts"
-                | "agents"
-        ) {
+        if DAEMON_TABLES.contains(&key) {
             continue; // each read by its own `parse_…`
         }
         let table = item
@@ -5125,6 +5137,38 @@ mod tests {
             Ok(DebtPay::Repay)
         );
         assert!(parse_debts("[debts]\npay = \"repay\"\n").is_ok());
+    }
+
+    /// A table with a parser of its own that `parse_daemon_port` refuses can never be used: the
+    /// daemon does not start with it.
+    #[test]
+    fn every_table_a_parser_reads_from_daemon_toml_is_accepted_there() {
+        let sources = [
+            include_str!("config.rs"),
+            include_str!("covmap.rs"),
+            include_str!("diagproblem.rs"),
+            include_str!("exitcov_job.rs"),
+        ];
+        let mut read = std::collections::BTreeSet::new();
+        for src in sources {
+            for f in src.split("\nfn ").flat_map(|s| s.split("\npub fn ")) {
+                let f = f.split("\n}\n").next().unwrap_or(f);
+                if !f.contains("\"daemon.toml") {
+                    continue;
+                }
+                for g in f.split("doc.get(\"").skip(1) {
+                    read.extend(g.split('"').next());
+                }
+            }
+        }
+        // The scan sees the parsers in each of the files.
+        for t in ["health", "coverage", "diagnose", "exitcov"] {
+            assert!(read.contains(t), "{t} is not in {read:?}");
+        }
+        for t in read {
+            assert_eq!(parse_daemon_port(&format!("[{t}]\n")), Ok(None), "[{t}]");
+        }
+        assert!(parse_daemon_port("[helth]\n").is_err());
     }
 
     #[test]

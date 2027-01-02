@@ -361,6 +361,8 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
 
     // 4g. A test step open past `stuck_min` with no run open and no wait: restart it once.
     crate::never_polled::silent_pass(d, &w, crate::daemon::now_ms());
+    // 4h. A testing task with no step run at all: start its test step again.
+    crate::never_polled::unstarted_pass(d, &w, crate::daemon::now_ms());
 
     // 5. Projections that no longer match the log (every tenth pass; it replays everything).
     if st.passes.is_multiple_of(10) {

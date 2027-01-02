@@ -144,3 +144,73 @@ fn a_suspect_whose_absence_does_not_cure_the_red_is_not_blamed() {
     assert!(splits(&w) > 0, "the bisect found it");
     assert!(!w.sent_back(bad).unwrap().contains("it changed"));
 }
+
+/// A CI job red on a warning gate's list, which names line 2 of `src/warn.rs`, on any tree that
+/// holds `t/warn.marker`; green on any other.
+fn warned_world() -> (W, crate::ci_fetch::Fake) {
+    let f = crate::ci_fetch::Fake::start();
+    let toml = "mode = \"direct-ci\"\nwindow = \"5s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n[on_red]\nladder = [\"blame-by-author\", \"bisect\"]\n";
+    let w = world_with(
+        toml,
+        &|_| f.ci_section(),
+        &[("src/warn.rs", "// top\nfn base() {}\n")],
+    );
+    for (run, end) in [(7, "failure"), (8, "success")] {
+        f.put(&format!("run-{run}.json"), format!("{{\"id\": {run}}}"));
+        f.put(
+            &format!("jobs-{run}.json"),
+            format!(
+                "[{{\"id\": {run}0, \"name\": \"linux\", \"status\": \"completed\", \"conclusion\": \"{end}\"}}]"
+            ),
+        );
+        f.put(&format!("artifacts-{run}.json"), "[]");
+    }
+    f.put(
+        "log-70.txt",
+        "2027-01-01T20:36:00.0Z 1 new compiler warning(s) in the code. Fix them:\n\
+         2027-01-01T20:36:00.1Z   src/warn.rs:2: unused variable `x`\n\
+         2027-01-01T20:36:00.2Z ##[error]Process completed with exit code 1.\n",
+    );
+    f.put("issues.json", "[]");
+    f.put("origin-path", w.s.origin.display().to_string());
+    f.put(
+        "ci-red.json",
+        "{\"marker\": \"t/warn.marker\", \"red\": 7, \"green\": 8}",
+    );
+    (w, f)
+}
+
+#[test]
+fn the_warned_line_author_goes_back_with_no_split() {
+    let (w, _f) = warned_world();
+    let bad = w.task(
+        "warns",
+        &[
+            ("src/warn.rs", "// top\nfn base() { let x = 1; }\n"),
+            ("t/warn.marker", "1"),
+        ],
+    );
+    let fine = w.task("fine", &[("b/ok.txt", "1")]);
+    wait_for("the author to be sent back", 180, || {
+        w.sent_back(bad).is_some()
+    });
+    wait_for("the other member to land", 120, || w.landed(fine));
+    let why = w.sent_back(bad).unwrap();
+    assert!(why.contains("src/warn.rs:2: unused variable"), "{why}");
+    assert!(w.sent_back(fine).is_none());
+    assert_eq!(splits(&w), 0, "no search was run");
+}
+
+#[test]
+fn a_warning_on_a_line_no_member_wrote_goes_to_the_next_rung() {
+    let (w, _f) = warned_world();
+    let bad = w.task("reddens CI", &[("t/warn.marker", "1")]);
+    let fine = w.task("fine", &[("b/ok.txt", "1")]);
+    wait_for("the culprit to be sent back", 180, || {
+        w.sent_back(bad).is_some()
+    });
+    wait_for("the other member to land", 120, || w.landed(fine));
+    assert!(splits(&w) > 0, "the bisect found it");
+    let why = w.sent_back(bad).unwrap();
+    assert!(!why.contains("your change wrote"), "{why}");
+}

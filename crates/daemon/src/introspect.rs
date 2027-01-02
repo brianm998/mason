@@ -18,6 +18,7 @@ use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
 use mason_core::introspect::Verdict;
 use mason_core::introspect::*;
+use mason_core::testing_level::{Testing, TestingLevel};
 use mason_core::*;
 use mason_engine::{reduce_in_place, World};
 use mason_store::{state_name, FindingRow, ScheduleRow, TriageRow};
@@ -2300,7 +2301,11 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
         .filter(|f| in_p(&f.project))
         .map(finding_json)
         .collect();
-    let per_project = per_project_numbers(rep, &in_p, from, to);
+    let level = |task: u64| {
+        let ov = d.store.task_overrides(task).unwrap_or_default();
+        Testing::from_overrides(&ov).level
+    };
+    let per_project = per_project_numbers(rep, &in_p, from, to, &level, &blamed_tasks(d));
     let tokens = tokens_per_landed(d, rep, &in_p, from, to);
     json!({
         "from": from, "to": to, "project": project,
@@ -2392,10 +2397,62 @@ fn tokens_per_landed(
     }
 }
 
+/// The tasks named as the cause of a fix (#5055). A fix that was canceled proves nothing.
+fn blamed_tasks(d: &Daemon) -> BTreeSet<u64> {
+    let Ok(w) = d.world() else {
+        return BTreeSet::new();
+    };
+    d.store
+        .task_causes()
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| {
+            w.tasks
+                .get(&TaskId(r.fix_task))
+                .is_none_or(|t| t.state != State::Canceled)
+        })
+        .filter_map(|r| r.cause_id.parse().ok())
+        .collect()
+}
+
+/// Of the tasks landed, how many a later fix names as its cause, in all and per testing level.
+fn later_fixed(
+    landed: &[u64],
+    level: &dyn Fn(u64) -> TestingLevel,
+    blamed: &BTreeSet<u64>,
+) -> Value {
+    let row = |tasks: &[u64]| {
+        let n = tasks.len() as u64;
+        let fixed = tasks.iter().filter(|t| blamed.contains(t)).count() as u64;
+        json!({"landed": n, "later_fixed": fixed, "share": per(fixed, n)})
+    };
+    let mut by_level = serde_json::Map::new();
+    for l in [
+        TestingLevel::None,
+        TestingLevel::Smoke,
+        TestingLevel::Medium,
+        TestingLevel::Full,
+    ] {
+        let of: Vec<u64> = landed.iter().copied().filter(|t| level(*t) == l).collect();
+        by_level.insert(l.word().into(), row(&of));
+    }
+    let mut all = row(landed);
+    all["by_testing_level"] = Value::Object(by_level);
+    all
+}
+
 /// The numbers the reviews counted by hand, per project (s255): the claim-to-land median and
 /// p90, send-backs per landed task by class, retries by failure class (the owner's and the
-/// daemon's), how long test-step runs took, and what is not recorded.
-fn per_project_numbers(rep: &Replay, in_p: &dyn Fn(&str) -> bool, from: u64, to: u64) -> Value {
+/// daemon's), how long test-step runs took, what is not recorded, and how many landed tasks a
+/// later fix names (`blamed`, by testing level; #5055).
+fn per_project_numbers(
+    rep: &Replay,
+    in_p: &dyn Fn(&str) -> bool,
+    from: u64,
+    to: u64,
+    level: &dyn Fn(u64) -> TestingLevel,
+    blamed: &BTreeSet<u64>,
+) -> Value {
     let mut names: BTreeSet<&String> = BTreeSet::new();
     names.extend(rep.lands.values().map(|(_, p)| p));
     names.extend(rep.sent_back.keys());
@@ -2410,11 +2467,13 @@ fn per_project_numbers(rep: &Replay, in_p: &dyn Fn(&str) -> bool, from: u64, to:
             .filter(|(_, (at, lp))| *at >= from && *at < to && lp == p)
             .filter_map(|(t, (at, _))| rep.claims.get(t).map(|(c, _, _)| at.saturating_sub(*c)))
             .collect();
-        let landed = rep
+        let landed_tasks: Vec<u64> = rep
             .lands
-            .values()
-            .filter(|(at, lp)| *at >= from && *at < to && lp == p)
-            .count() as u64;
+            .iter()
+            .filter(|(_, (at, lp))| *at >= from && *at < to && lp == p)
+            .map(|(t, _)| *t)
+            .collect();
+        let landed = landed_tasks.len() as u64;
         let mut by_class = serde_json::Map::new();
         let mut per_landed = serde_json::Map::new();
         let sb = rep.sent_back.get(p.as_str());
@@ -2444,6 +2503,7 @@ fn per_project_numbers(rep: &Replay, in_p: &dyn Fn(&str) -> bool, from: u64, to:
             p.to_string(),
             json!({
                 "landed": landed,
+                "escaped_bugs": later_fixed(&landed_tasks, level, blamed),
                 "claim_to_land": {
                     "median_ms": median(times.clone()),
                     "p90_ms": p90(times.clone()),
@@ -2980,8 +3040,9 @@ mod tests {
 
     #[test]
     fn the_digest_counts_send_backs_retries_and_run_times_per_project_from_the_events() {
+        let medium = |_| TestingLevel::Medium;
         let r = numbers_log(0, 100_000);
-        let v = per_project_numbers(&r, &|_| true, 0, 100_000);
+        let v = per_project_numbers(&r, &|_| true, 0, 100_000, &medium, &BTreeSet::new());
         let p = &v["p"];
         assert_eq!(p["landed"], 1);
         assert_eq!(p["claim_to_land"]["median_ms"], 20_000);
@@ -3003,7 +3064,7 @@ mod tests {
             .contains("not"));
         // Outside the window nothing is counted.
         let r = numbers_log(50_000, 60_000);
-        let none = per_project_numbers(&r, &|_| true, 50_000, 60_000);
+        let none = per_project_numbers(&r, &|_| true, 50_000, 60_000, &medium, &BTreeSet::new());
         assert!(none["p"].is_null() || none["p"]["send_backs"]["by_class"]["test_red"] == 0);
     }
 }

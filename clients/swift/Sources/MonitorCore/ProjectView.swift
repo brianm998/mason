@@ -85,7 +85,8 @@ public struct CiCardContent: Equatable, Sendable {
     public var age: String
     public var line: String
     public var link: URL?
-    /// "Full CI: red a1ad6d7 2 h ago, 2 behind"; empty when no full run has finished.
+    /// "Full CI: red a1ad6d7 2 h ago, 2 behind", then a line for the nights each full-run schedule
+    /// was green; empty when no full run has finished.
     public var fullLine: String
     public var fullTone: CiCardTone
     public var fullLink: URL?
@@ -118,6 +119,7 @@ public struct CiCardContent: Equatable, Sendable {
             if c.fullRunning { t += ", another running" }
             fullLine = t
         }
+        fullLine = ([fullLine] + c.fullNights).filter { !$0.isEmpty }.joined(separator: "\n")
         hasWorkflow = c.hasWorkflow_p
         // A setup state that is not a reading of a run replaces the status row with muted words.
         var words: String?

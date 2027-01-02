@@ -1728,14 +1728,6 @@ impl<'a> Ctx<'a> {
             });
         }
         banners.extend(self.alert_banners(project));
-        if let Some((session, text)) = crate::health::banner(self.d, &self.owner_sessions) {
-            banners.push(Banner {
-                kind: "health".into(),
-                text,
-                session,
-                ..Default::default()
-            });
-        }
         for b in &mut banners {
             if b.level.is_empty() {
                 b.level = banner_level(&b.kind).into();

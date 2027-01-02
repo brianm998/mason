@@ -2,6 +2,11 @@
 
 //! What happens to things that wait for the owner (task 2098, decision 1895).
 //!
+//! A diagnosis or cause card that the screen below passes does not wait at all: the pipeline takes
+//! its recommended option once triage has had its turn ([`at_once_pass`], decision 4803), and the
+//! owner may choose another one for [`OFFER_MS`]. A `batch:` problem card does the same; a
+//! `release:` one never does.
+//!
 //! An unanswered question or diagnosis card used to wait for ever. Now, once its window
 //! (`[health] owner_wait_window_h`) has passed:
 //!
@@ -25,7 +30,8 @@ use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::Card;
 use mason_core::{State, Task, TaskId};
 use mason_store::health_log::HealthRow;
-use serde_json::Value;
+use mason_store::DiagnosisRow;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// A question whose key starts with this may be answered by the clock.
@@ -37,6 +43,8 @@ const REQUEUED: &str = "land_requeue";
 /// Accepted requeues of one task in a day, at most: a task that needs more is a finding.
 const MAX_REQUEUES_PER_DAY: usize = 3;
 const DAY_MS: u64 = 24 * 3_600_000;
+/// How long the owner may choose another option of a card the pipeline applied.
+pub const OFFER_MS: u64 = DAY_MS;
 
 /// What to do with one waiting card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +103,23 @@ pub fn takeable(card: &Card, diagnosis: Option<&Value>) -> Option<usize> {
         }
     }
     Some(i)
+}
+
+/// The option the pipeline takes as soon as a diagnosis card is there: what the clock may take
+/// ([`takeable`]), except on a `release:` problem, which is always the owner's.
+pub fn at_once(card: &Card, stored: &Value, problem: Option<&str>) -> Option<usize> {
+    if problem.is_some_and(|k| !k.starts_with("batch:")) {
+        return None;
+    }
+    takeable(card, Some(stored))
+}
+
+/// Whether the owner may still choose another option of `row`, whose arguments are `a`: the
+/// pipeline applied it less than [`OFFER_MS`] ago.
+pub fn offered(row: &DiagnosisRow, a: &Value, now: u64) -> bool {
+    row.status == "applied"
+        && a["applied_by"] == "pipeline"
+        && now.saturating_sub(row.decided_ms) < OFFER_MS
 }
 
 /// The decision for a card asked at `asked_ms`, at `now`, with `window_ms` (0: no expiry).
@@ -358,9 +383,214 @@ pub fn expire(d: &Arc<Daemon>, now: u64) -> (Vec<u64>, Vec<u64>) {
     (taken, reminded)
 }
 
-/// One pass of both rules.
+/// Why a card that passes the screen still waits: what `diagnose::decide` keeps for the owner,
+/// and the limits on automatic retries. The window deals with these as before.
+fn held_back(d: &Daemon, t: &Task, row: &DiagnosisRow, a: &Value, option: &Value) -> bool {
+    let acts: Vec<&Value> = match option["actions"].as_array() {
+        Some(l) => l.iter().collect(),
+        None => vec![option],
+    };
+    let retries = acts.iter().any(|x| x["action"] == "retry");
+    // A retry the loop is about to make, or a second one for the same failure (task 2096).
+    let retry_spent = retries
+        && (crate::autoretry::pending(d, t)
+            || a["signature"].as_str().is_some_and(|s| {
+                let rows = d.store.diagnoses(Some(row.task)).unwrap_or_default();
+                crate::diagnose::retried_signature(&rows, s)
+            }));
+    retry_spent
+        // The owner's own call that failed the task (task 1111).
+        || crate::recovery::card_only(d, row.task, row.failed_at)
+        // A challenge refuted the diagnosis (task 2272).
+        || crate::challenge::keeps_for_owner(a)
+        // Queuing a proposed task is the owner's to choose.
+        || acts.iter().any(|x| x["queue"] == true)
+        // A task the option leaves out would lose its card with nothing done.
+        || (crate::diagnose::is_cause(row)
+            && !crate::diagcause::tasks_of(row)
+                .iter()
+                .all(|t| crate::diagcause::recommended_covers(a, *t)))
+}
+
+/// Whether a triage session is still reading a card of one of `tasks`.
+fn triaging(d: &Daemon, tasks: &[u64]) -> bool {
+    let running = d.intro.running.lock().unwrap_or_else(|e| e.into_inner());
+    tasks.iter().any(|t| {
+        let mark = format!("triage:{t}:");
+        running.keys().any(|k| k.starts_with(&mark))
+    })
+}
+
+/// Apply the recommended option of one task or cause card, when it may be. Returns whether it did.
+fn apply_card(d: &Arc<Daemon>, id: u64) -> bool {
+    // Held across the reads: a card is recorded, and handed to triage, under it.
+    let _gate = crate::diagnose::decide_gate();
+    let find = || {
+        d.store
+            .diagnoses(None)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|r| r.id == id && r.status == "pending")
+    };
+    let Some(row) = find() else { return false };
+    let row = crate::diagnose::refresh_card(d, &row).unwrap_or(row);
+    let a: Value = serde_json::from_str(&row.args).unwrap_or_default();
+    if !a["at_once"].is_null() {
+        return false;
+    }
+    let tasks = if crate::diagnose::is_cause(&row) {
+        crate::diagcause::tasks_of(&row)
+    } else {
+        vec![row.task]
+    };
+    if triaging(d, &tasks) {
+        return false;
+    }
+    let Ok(w) = d.world() else { return false };
+    let holder = tasks
+        .iter()
+        .filter_map(|t| w.tasks.get(&TaskId(*t)))
+        .find(|t| crate::diagnose::pending_card(d, t).is_some_and(|r| r.id == id))
+        .cloned();
+    drop(w);
+    let Some(t) = holder else { return false };
+    // The same cards the window leaves alone.
+    if matches!(d.store.explore_close(t.id.0), Ok(Some(_)))
+        || crate::deferred::waiting(d, t.id.0)
+        || crate::questiononce::primary_of(d, t.id).is_some()
+    {
+        return false;
+    }
+    let Some((card, _)) = crate::diagnose::row_card(&row) else {
+        return false;
+    };
+    let stored: Value = serde_json::from_str(&row.card).unwrap_or_default();
+    let Some(i) = at_once(&card, &stored, None) else {
+        return false;
+    };
+    if held_back(d, &t, &row, &a, &stored["options"][i]["action"]) {
+        return false;
+    }
+    let label = card.options[i].label.clone();
+    match crate::diagnose::carry_out_option(d, &row, i, None) {
+        Ok(said) => {
+            mark_applied(d, &row, i, &label, &said);
+            crate::attention::intervene(
+                d,
+                "owner_wait_applied",
+                Some(t.id),
+                crate::health::WHO,
+                &format!("applied: {label}"),
+                "",
+            );
+            true
+        }
+        Err(why) => {
+            // Once: the card stays the owner's, with what was refused on it.
+            tracing::warn!(
+                diagnosis = id,
+                "the recommended option was not applied: {why}"
+            );
+            set_arg(d, id, "at_once", json!({"failed": why}));
+            false
+        }
+    }
+}
+
+/// Write one key into the row's arguments as they are stored now.
+pub(crate) fn set_arg(d: &Daemon, id: u64, key: &str, value: Value) {
+    let Some(mut a) = d
+        .store
+        .diagnoses(None)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.id == id)
+        .and_then(|r| serde_json::from_str::<Value>(&r.args).ok())
+        .filter(Value::is_object)
+    else {
+        return;
+    };
+    a[key] = value;
+    let _ = d.store.set_diagnosis_args(id, &a.to_string());
+}
+
+/// Record that the pipeline applied option `i` of `row`, and what that did.
+pub(crate) fn mark_applied(d: &Daemon, row: &DiagnosisRow, i: usize, label: &str, said: &str) {
+    set_arg(d, row.id, "applied_by", json!("pipeline"));
+    set_arg(
+        d,
+        row.id,
+        "applied",
+        json!({"option": i, "label": label, "said": said}),
+    );
+    let _ = d.store.set_diagnosis_status(row.id, "applied", now_ms());
+    d.poke();
+}
+
+/// Take back what the applied option did, before the owner's other choice is carried out: the
+/// tickets it filed are canceled unless they landed or are landing (or `keep` names their title),
+/// and the waits of `tasks` end. Returns what was done, in words.
+pub(crate) fn undo(d: &Arc<Daemon>, tasks: &[u64], said: &str, keep: &[String]) -> Vec<String> {
+    let mut done = vec![];
+    for (at, _) in said.match_indices("filed #") {
+        let Some(n) = crate::diagcause::filed_number(&said[at..]) else {
+            continue;
+        };
+        let open = d.world().ok().is_some_and(|w| {
+            w.tasks.get(&TaskId(n)).is_some_and(|t| {
+                !matches!(t.state, State::Landed | State::Landing | State::Canceled)
+                    && !keep.contains(&t.title)
+            })
+        });
+        if open
+            && d.emit(mason_core::EventKind::Canceled {
+                task: TaskId(n),
+                delete_branch: false,
+            })
+            .is_ok()
+        {
+            done.push(format!("canceled #{n}"));
+        }
+    }
+    let waits = d.store.diagnosis_waits().unwrap_or_default();
+    for t in tasks {
+        if waits.iter().any(|w| w.0 == *t) && d.store.clear_diagnosis_wait(*t).is_ok() {
+            done.push(format!("#{t} no longer waits"));
+        }
+    }
+    done
+}
+
+/// Apply every pending card that need not wait (decision 4803). Returns the diagnosis ids. A
+/// window of 0 turns this off with the rest of the clock.
+pub fn at_once_pass(d: &Arc<Daemon>) -> Vec<u64> {
+    at_once_pass_with(d, &|project, key| {
+        crate::diagproblem::still_stands(d, project, key)
+    })
+}
+
+/// [`at_once_pass`] with the test of whether the problem `(project, key)` still stands.
+pub fn at_once_pass_with(d: &Arc<Daemon>, stands: &dyn Fn(&str, &str) -> bool) -> Vec<u64> {
+    if d.cfg.health.owner_wait_window_h == 0 {
+        return vec![];
+    }
+    d.store
+        .diagnoses(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.status == "pending" && !r.card.is_empty())
+        .filter(|r| match crate::diagproblem::key_of_row(r) {
+            Some(_) => crate::diagproblem::apply_at_once(d, r.id, stands),
+            None => apply_card(d, r.id),
+        })
+        .map(|r| r.id)
+        .collect()
+}
+
+/// One pass of the rules.
 pub fn tick(d: &Arc<Daemon>) {
     let now = now_ms();
+    at_once_pass(d);
     expire(d, now);
     requeue_orphans(d, now);
 }
@@ -368,6 +598,7 @@ pub fn tick(d: &Arc<Daemon>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     const H: u64 = 3_600_000;
 
     #[test]
@@ -403,7 +634,6 @@ mod tests {
     #[test]
     fn the_clock_never_takes_an_owner_option() {
         use mason_adapter_api::card::{CardOption, Origin, Who};
-        use serde_json::json;
         let card = |who| Card {
             ask: "What now?".into(),
             why: String::new(),
@@ -431,6 +661,18 @@ mod tests {
         assert_eq!(takeable(&card(Who::Mason), Some(&stored)), Some(0));
         assert_eq!(takeable(&card(Who::Owner), Some(&stored)), None);
         assert_eq!(takeable(&card(Who::Both), Some(&stored)), None);
+    }
+
+    #[test]
+    fn a_release_problem_is_never_taken_at_once() {
+        let stored = json!({"ask": "?", "why": "w", "key": "diagnosis:1", "options": [
+            {"label": "File the fix", "recommended": true, "action": {"action": "file_task"}},
+            {"label": "Leave it", "action": {"action": "dismiss"}}
+        ]});
+        let card = Card::from_json(&stored).expect("card");
+        assert_eq!(at_once(&card, &stored, None), Some(0));
+        assert_eq!(at_once(&card, &stored, Some("batch:app:3")), Some(0));
+        assert_eq!(at_once(&card, &stored, Some("release:app:31")), None);
     }
 
     #[test]

@@ -296,6 +296,9 @@ pub struct HolderFact {
     pub position: u32,
     /// A holder is a runner-pool check lease: its run length is one job, not the check.
     pub check: bool,
+    /// Every holder's process is alive and has held for less than its measured time: the wait
+    /// is expected, whatever the age of the newest grant.
+    pub live_in_time: bool,
 }
 
 /// Holder facts from the grant times (`since`) of a slot's holders; `None` without holders.
@@ -314,6 +317,7 @@ pub fn holder_fact(
         queue_depth,
         position,
         check,
+        live_in_time: false,
     })
 }
 
@@ -727,9 +731,22 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                     .holders
                     .as_ref()
                     .is_none_or(|h| h.last_grant_ms >= l.wait_ms);
+                let held_in_time = t.holders.as_ref().is_some_and(|h| h.live_in_time);
                 // A fresh grant means the queue is moving: however long the cumulative wait,
-                // it is an aged-wait note (decision 1620), not a warning.
-                if quiet {
+                // it is an aged-wait note (decision 1620), not a warning. Neither is a wait
+                // behind live holders inside their measured time (decision 4806).
+                if quiet && held_in_time {
+                    out.push(f(
+                        format!("wait-held:{}", t.id),
+                        "wait",
+                        Severity::Note,
+                        format!("#{} has waited {} min for {what}", t.id, mins(*ms)),
+                        vec![format!(
+                            "#{} is {}; every holder is alive and inside its measured time",
+                            t.id, t.state
+                        )],
+                    ));
+                } else if quiet {
                     let mut ev = vec![format!("#{} is {}; the wait is `{what}`", t.id, t.state)];
                     if let Some(h) = &t.holders {
                         let bound_text = match bound {
@@ -2462,6 +2479,7 @@ mod tests {
                     queue_depth: 2,
                     position: 1,
                     check: true,
+                    live_in_time: false,
                 }),
                 pool_wait: true,
                 ..Default::default()
@@ -2873,6 +2891,24 @@ mod tests {
         assert!(!f[0].evidence.iter().any(|e| e.contains("bound")));
         // No grant for 3 h: the quiet branch still fires.
         assert_eq!(keys(&at(3 * H, 4 * H)), ["stuck:wait:7"]);
+    }
+
+    #[test]
+    fn a_wait_behind_live_holders_inside_their_time_is_a_note() {
+        let at = |live_in_time: bool| {
+            let mut h = holder_fact(&[100 * H - 3 * H], 100 * H, 1, 1, false).unwrap();
+            h.live_in_time = live_in_time;
+            let x = Facts {
+                tasks: vec![waiter(7, 4 * H, Some(h))],
+                ..Default::default()
+            };
+            judge(&x, &l())
+        };
+        let f = at(true);
+        assert_eq!(keys(&f), ["wait-held:7"]);
+        assert_eq!(f[0].severity, Severity::Note);
+        assert!(fresh(&f, &[], 0, H).is_empty());
+        assert_eq!(keys(&at(false)), ["stuck:wait:7"]);
     }
 
     #[test]

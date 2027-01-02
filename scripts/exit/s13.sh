@@ -180,7 +180,9 @@ JSON
 cat > "$root/work.json" <<JSON
 {"steps": {"develop": [[$turn], [$turn]]}}
 JSON
-for p in asker:ask worker:work; do
+# The two questions are asked in two projects: in one project the second task would join the
+# first's card, and one answer would go to both (#5060).
+for p in asker:ask asker2:ask worker:work; do
   cat > "$root/c/projects/${p%%:*}.toml" <<TOML
 path = "$root/repo"
 base = "main"
@@ -226,7 +228,7 @@ daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 # At start the daemon reads only what is already fetched, and the definition above was pushed
 # after the clone: until the watcher's first fetch the built-in pipeline is in force, and a task
 # admitted then runs `test = "true"` instead of the slow suite. Fetch and apply it now.
-for p in asker worker; do
+for p in asker asker2 worker; do
   m definition reload --project "$p" | grep -qE 'Applied|Nothing changed' \
     || { echo "the $p definition did not apply" >&2; m definition show --project "$p" >&2; exit 1; }
 done
@@ -236,7 +238,7 @@ touch "$root/slow.flag"
 # carries no secret, which the loopback listener refuses (554f1babd2).
 # Answers: one task answered from each monitor.
 a=$(m task add "Answered from SwiftUI" --project asker --explored --body x | task_id)
-b=$(m task add "Answered from Compose" --project asker --explored --body x | task_id)
+b=$(m task add "Answered from Compose" --project asker2 --explored --body x | task_id)
 # Cancels and skips: tasks whose slow suite is running.
 c1=$(m task add "Cancelled from SwiftUI" --project worker --explored --body x | task_id)
 c2=$(m task add "Cancelled from Compose" --project worker --explored --body x | task_id)

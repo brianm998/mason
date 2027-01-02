@@ -162,7 +162,7 @@ FlowCfg.runners_waiting	config	crates/daemon/src/config.rs	owner config	typed de
 FlowCfg.tasks_waiting	config	crates/daemon/src/config.rs	owner config	typed default	display	Requests of any kind waiting for a slot; at or over this the step defers.	keep
 HealthCfg.interval_m	config	crates/daemon/src/config.rs	owner config	30	display	Minutes between checks; 0 turns the loop off (`mason health` still works).	keep
 HealthCfg.limits	config	crates/daemon/src/config.rs	unknown (no key literal)	Default::default()	budget	none found	keep
-HealthCfg.needs_owner_ttl_m	config	crates/daemon/src/config.rs	owner config	120	display	A health session waiting for the owner this long is ended as timed out (s1175).	keep
+HealthCfg.needs_owner_ttl_m	config	crates/daemon/src/config.rs	owner config	120	display	Accepted and ignored: a health session no longer waits for the owner (decision 4806).	keep
 HealthCfg.health_proposals_per_week	config	crates/daemon/src/config.rs	owner config	10	display	Proposals a health session may file per week for MASON's own project; they do not count against `[self] per_week` (s1175).	keep
 HealthCfg.owner_wait_window_h	config	crates/daemon/src/config.rs	owner config	24	display	An unanswered question or cause card on the low-risk list takes its recommended option after this many hours; any other gets one reminder then and stays (#2098). 0 turns the expiry and the reminder off.	keep
 HealthCfg.cause_hold_ttl_h	config	crates/daemon/src/config.rs	owner config	6	display	A pending cause card stops holding automatic retries after this many hours (#2098); 0: it holds until answered.	keep

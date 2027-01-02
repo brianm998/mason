@@ -1183,6 +1183,103 @@ pub fn pending_row(d: &Daemon, key: &str) -> Option<DiagnosisRow> {
         .rfind(|r| r.status == "pending" && key_of_row(r).as_deref() == Some(key))
 }
 
+/// The card of a problem key the pipeline applied that the owner may still change.
+fn offered_row(d: &Daemon, key: &str) -> Option<DiagnosisRow> {
+    d.store
+        .diagnoses(Some(0))
+        .ok()?
+        .into_iter()
+        .rfind(|r| key_of_row(r).as_deref() == Some(key))
+        .filter(|r| {
+            let a: Value = serde_json::from_str(&r.args).unwrap_or_default();
+            crate::owner_wait::offered(r, &a, now_ms())
+        })
+}
+
+/// Whether the project's red problem `key` is there now.
+pub(crate) fn still_stands(d: &Daemon, project: &str, key: &str) -> bool {
+    current_keys(d, project).is_some_and(|k| k.contains(&key.to_string()))
+}
+
+/// Apply the recommended option of the pending problem card `id`, when it need not wait
+/// (decision 4803): a `batch:` problem that still stands and passes the screen. Returns whether
+/// it did.
+pub(crate) fn apply_at_once(d: &Arc<Daemon>, id: u64, stands: &dyn Fn(&str, &str) -> bool) -> bool {
+    if !switched_on(d) {
+        return false;
+    }
+    let _apply = lock(&APPLY);
+    let Some(row) = d
+        .store
+        .diagnoses(Some(0))
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.id == id && r.status == "pending")
+    else {
+        return false;
+    };
+    let a: Value = serde_json::from_str(&row.args).unwrap_or_default();
+    let Some(key) = key_of_row(&row).filter(|k| k.starts_with("batch:")) else {
+        return false;
+    };
+    let Some(project) = project_of(&key) else {
+        return false;
+    };
+    if !a["at_once"].is_null() || crate::challenge::keeps_for_owner(&a) || !stands(&project, &key) {
+        return false;
+    }
+    let Some((card, _)) = crate::diagnose::row_card(&row) else {
+        return false;
+    };
+    let stored: Value = serde_json::from_str(&row.card).unwrap_or_default();
+    let Some(i) = crate::owner_wait::at_once(&card, &stored, Some(&key)) else {
+        return false;
+    };
+    let o = a["options"][i].clone();
+    let label = card.options[i].label.clone();
+    let note = plan_texts(&o)
+        .iter()
+        .any(|t| loosens(t))
+        .then_some(NO_WEAKENING);
+    let ask = Ask {
+        project: &project,
+        key: &key,
+        route: None,
+        context: "",
+        filing: Filing {
+            priority: Priority::Normal,
+            // The text comes from a session that read CI logs.
+            trust: TrustSource::OwnerAgent,
+            mark: None,
+            note,
+        },
+    };
+    let mut done = Done::default();
+    if let Err((_, why)) = carry_out(d, &row, &a, &o, &ask, &mut done) {
+        tracing::warn!(key, "the recommended option was not applied: {why}");
+        crate::owner_wait::set_arg(d, id, "at_once", json!({"failed": why}));
+        return false;
+    }
+    let said = done.said.join(" | ");
+    let mut a2 = a.clone();
+    a2["answered"] = json!({"by": "mason", "option": label, "at": now_ms()});
+    let dismissed = done.dismissed;
+    store_answer(d, id, a2, &done);
+    if !dismissed {
+        crate::owner_wait::mark_applied(d, &row, i, &label, &said);
+    }
+    log(
+        d,
+        "problem_answered",
+        &project,
+        "daemon",
+        &key,
+        &format!("option {label:?}: {said}"),
+    );
+    d.poke();
+    true
+}
+
 /// The option the owner picked: a 1-based number or a label.
 fn pick<'a>(a: &'a Value, option: &str) -> Option<&'a Value> {
     let opts = a["options"].as_array()?;
@@ -1224,7 +1321,9 @@ pub fn answer(
     }
     let project = project_of(key).ok_or((400, "not a problem key".to_string()))?;
     let _apply = lock(&APPLY);
-    let row = pending_row(d, key).ok_or((404, "no card waits for this problem".to_string()))?;
+    let row = pending_row(d, key)
+        .or_else(|| offered_row(d, key))
+        .ok_or((404, "no card waits for this problem".to_string()))?;
     let a: Value = serde_json::from_str(&row.args).unwrap_or_default();
     let o = pick(&a, option)
         .ok_or((400, format!("no option {option:?} on the card")))?
@@ -1249,8 +1348,23 @@ pub fn answer(
         context,
         filing: Filing::owner(),
     };
+    // Another option than the one the pipeline applied (decision 4803).
+    if row.status == "applied" {
+        if a["applied"]["label"] == o["label"] {
+            return Err((409, "that option is already applied by the pipeline".into()));
+        }
+        let keep: Vec<String> = actions_of(&o)
+            .iter()
+            .filter_map(|x| x["title"].as_str().map(String::from))
+            .collect();
+        let said = a["applied"]["said"].as_str().unwrap_or_default();
+        done.said = crate::owner_wait::undo(d, &[], said, &keep);
+    }
     carry_out(d, &row, &a, &o, &ask, &mut done)?;
     let mut a2 = a.clone();
+    if row.status == "applied" {
+        a2["applied_by"] = json!("owner");
+    }
     a2["answered"] = json!({"option": o["label"], "route": route.map(Route::name), "context": context, "at": now_ms()});
     store_answer(d, row.id, a2, &done);
     log(

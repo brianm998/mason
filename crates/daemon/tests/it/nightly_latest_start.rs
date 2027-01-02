@@ -65,6 +65,10 @@ impl Host for Fake {
     }
     fn rerun_failed(&self, run: u64) -> Result<(), String> {
         self.calls.lock().unwrap().push(format!("rerun {run}"));
+        // The rerun ends as the first attempt did.
+        for r in self.runs.lock().unwrap().iter_mut().filter(|r| r.id == run) {
+            r.attempt = 2;
+        }
         Ok(())
     }
     fn cancel_run(&self, run: u64) -> Result<(), String> {
@@ -290,7 +294,7 @@ fn a_red_run_files_its_tickets_by_the_one_function_every_trigger_uses() {
                 })
                 .unwrap();
         }
-        // Develop moved on, so the red is recorded and filed without a rerun.
+        // Develop moved on: the failed job is rerun at its own commit, then filed.
         for i in 0..4 {
             follow(
                 &d,

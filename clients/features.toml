@@ -706,6 +706,15 @@ ios = "done"
 android = "done"
 android_reason = "The Android phone's read-only Project view shows the CI card line"
 
+[feature.project-ci-nights]
+description = "The CI card of a project card says on how many of the last 7 nights each full-run schedule was green (\"full run green on 5 of the last 7 nights\"), under the Full CI line"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "The Android phone's read-only Project view shows the CI card line, not the Full CI line or the nights under it"
+platform_reason = "The Android phone's read-only Project view does not show the full run"
+
 [feature.project-ci-setup]
 description = "A project card with no CI connected opens an owner chat with an agent that sets it up: it reads the workflows on the base branch and their recent runs, asks which is the gate (or proposes one when there is none), files one code task for the repository and says which [ci] lines to add to the registration"
 swift = "done"
