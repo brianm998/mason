@@ -8390,6 +8390,14 @@ fn agent_job(c: &Ctx) {
         _ => prompt,
     };
 
+    // What the owner has already told this project (#5060).
+    let prompt = match crate::questiononce::block(&c.d, &c.project.id) {
+        Some(b) if matches!(kind, StepKind::Explore | StepKind::Develop) => {
+            format!("{prompt}\n\n{b}")
+        }
+        _ => prompt,
+    };
+
     // The files the owner attached to the task (task 4940). Every session of these steps runs
     // on this machine (a local step host), so the paths are there to read.
     let prompt = match crate::attachments::block(&dir) {
@@ -10552,7 +10560,18 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 crate::agentrun::offer_grant(&workflow_request(c), &mut card);
             }
             crate::movedcard::record(&c.d, task, &mason_adapter_api::card::hash(&card.to_text()));
+            // Asked once per project (#5060): a project fact answers it, or it joins the open
+            // card that already asks it.
+            let gate = crate::questiononce::gate();
+            let fact = match earlier {
+                Some(_) => None,
+                None => crate::questiononce::fact_for(&c.d, task, &card),
+            };
+            if earlier.is_none() && fact.is_none() {
+                crate::questiononce::join_open(&c.d, task, &card);
+            }
             let recorded = c.emit(EventKind::QuestionAsked { task, question: card.to_text() });
+            drop(gate);
             // Recorded, or refused for good: a stored question must not return.
             let _ = std::fs::remove_file(dir.join(format!("asked-r{}.json", c.run.0)));
             if !recorded {
@@ -10561,6 +10580,9 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     "the agent asked the owner a question from a step that cannot ask ({:?}): {}",
                     c.state, card.ask
                 ));
+            }
+            if let Some(fact) = &fact {
+                crate::questiononce::answer_with_fact(&c.d, task, fact);
             }
             if let Some(prev) = earlier {
                 let w = c.d.world().ok();

@@ -94,6 +94,7 @@ pub fn card_json_for(d: &Daemon, task: TaskId, card: &Card, hash: &str) -> Value
     let mut v = card_json(card, hash);
     crate::ownersteps::overlay(d, task, hash, &mut v);
     crate::deferred::overlay(d, task, hash, &mut v);
+    crate::questiononce::overlay(d, task, &mut v);
     v
 }
 
@@ -171,6 +172,8 @@ pub enum Actor {
     /// The clock: a low-risk card whose window passed takes its recommended option
     /// ([`crate::owner_wait`], task 2098).
     Expiry,
+    /// A stored project fact answers a question it answered before ([`crate::questiononce`]).
+    Fact,
 }
 
 /// What the next agent is told about an answer the clock gave.
@@ -207,6 +210,23 @@ pub fn answer_as_triage(
     hash: &str,
 ) -> Result<String, Refusal> {
     answer_by(d, task, answer, hash, TRIAGE, None, None, Actor::Triage)
+}
+
+/// What the next agent is told about an answer taken from a project fact.
+pub const FACT_NOTE: &str =
+    "(Answered from a project fact the owner gave earlier, not asked again. If it is wrong, say so.)";
+
+/// An answer from project fact `fact` to a task's open question. It is held to what triage's
+/// answer is held to: [`crate::triageguard`] must allow the question and the answer.
+pub fn answer_from_fact(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    answer: &str,
+    hash: &str,
+    fact: u64,
+) -> Result<String, Refusal> {
+    let who = format!("project fact #{fact}");
+    answer_by(d, task, answer, hash, &who, None, None, Actor::Fact)
 }
 
 /// Is this option label (after `Choose:`) the waiver? `Waive` alone, or `Waive` followed by a
@@ -337,6 +357,13 @@ fn answer_by(
     } else {
         (false, None, false)
     };
+    // The card as it was answered, for the tasks that joined it and for the project's facts.
+    let asked = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&task).cloned())
+        .filter(|t| t.state == State::NeedsAttention)
+        .and_then(|t| card_of(d, &t));
     let r = match answer_inner(d, task, answer, hash, who, context, steps_run, actor) {
         // Nothing is settled yet: the answer is delivered when the tasks it waits for land.
         Ok(Answer::Held(text)) => return Ok(text),
@@ -371,7 +398,56 @@ fn answer_by(
         // The question is settled: a chat about its steps has nothing left to advise on.
         crate::ownersteps::end_for_task(d, task);
     }
+    if let (true, Some((card, asked_hash))) = (r.is_ok(), &asked) {
+        if actor == Actor::Owner {
+            crate::questiononce::capture(d, task, card, asked_hash, answer, context, who, false);
+        }
+        answer_joined(d, task, card, asked_hash, answer, who, context, actor);
+    }
     r
+}
+
+/// One answer goes to every task that joined the card (#5060): each is answered as itself, with
+/// its own card's hash, and by the same answerer.
+#[allow(clippy::too_many_arguments)]
+fn answer_joined(
+    d: &Arc<Daemon>,
+    primary: TaskId,
+    card: &Card,
+    hash: &str,
+    answer: &str,
+    who: &str,
+    context: Option<&str>,
+    actor: Actor,
+) {
+    for join in crate::questiononce::joined_on(d, primary, hash) {
+        let _ = d.store.clear_question_join(join.task);
+        let task = TaskId(join.task);
+        let theirs = d
+            .world()
+            .ok()
+            .and_then(|w| w.tasks.get(&task).cloned())
+            .and_then(|t| card_of(d, &t))
+            .filter(|(_, h)| *h == join.hash);
+        // Answered by itself, or asking something else by now.
+        let Some((theirs, theirs_hash)) = theirs else {
+            continue;
+        };
+        let said = crate::questiononce::translate(card, &theirs, answer);
+        if let Err((_, why)) = answer_by(d, task, &said, &theirs_hash, who, context, None, actor) {
+            crate::ownernotes::append_as(
+                &d.task_dir(task),
+                now_ms(),
+                crate::ownernotes::NOTE_STEP,
+                &format!(
+                    "the answer on #{} did not reach this task: {why}",
+                    primary.0
+                ),
+                "system",
+                "daemon",
+            );
+        }
+    }
 }
 
 /// What [`answer_inner`] did with an answer.
@@ -551,7 +627,13 @@ fn answer_inner(
             "the per-task budget card is the owner's to answer".into(),
         ));
     }
-    if actor == Actor::Triage {
+    if actor == Actor::Fact && (diagnosis.is_some() || card.key == crate::reviewcap::KEY) {
+        return Err((
+            403,
+            "a project fact answers only an agent's question".into(),
+        ));
+    }
+    if matches!(actor, Actor::Triage | Actor::Fact) {
         triage_may_answer(&card, &text, diagnosis.as_ref(), picked)?;
     }
     if actor == Actor::Expiry {
@@ -591,6 +673,7 @@ fn answer_inner(
         Actor::Owner => stored,
         Actor::Triage => format!("{stored}\n{TRIAGE_NOTE}"),
         Actor::Expiry => format!("{stored}\n{EXPIRY_NOTE}"),
+        Actor::Fact => format!("{stored}\n{FACT_NOTE}"),
     };
     // What the resumed agent is told of MASON's own options (task 4638).
     let mut stored = stored;
@@ -608,6 +691,7 @@ fn answer_inner(
         Actor::Owner => remember(d, task, ask, &stored),
         Actor::Triage => remember_by(d, task, ask, &stored, "Triage"),
         Actor::Expiry => remember_by(d, task, ask, &stored, "The clock"),
+        Actor::Fact => remember_by(d, task, ask, &stored, "A project fact"),
     };
     let intervened = |d: &Daemon| {
         // Triage's answers are counted by its own rows, not as the owner's interventions.
@@ -2069,14 +2153,26 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     let Ok(w) = d.world() else { return out };
     let (bursts, in_outage) = crate::autoretry::burst_alerts(d, &w);
     let answered = crate::deferred::waits(d, &w);
+    let joins = crate::questiononce::joins(d);
     for t in w.tasks.values() {
         match t.state {
             // Answered, and waiting for another task (task 4302): nothing for the owner to do.
             State::NeedsAttention | State::Failed if answered.contains_key(&t.id.0) => {}
+            // Its question is on another task's card, which alerts for both (#5060).
+            State::NeedsAttention if joins.iter().any(|j| j.task == t.id.0) => {}
             // An explorer's close nobody needs to answer: its window closes it (`closer.rs`).
             State::NeedsAttention if crate::closer::quiet(d, t) => {}
             State::NeedsAttention => {
-                let ask = card_of(d, t).map_or_else(String::new, |(c, _)| c.ask);
+                let mut ask = card_of(d, t).map_or_else(String::new, |(c, _)| c.ask);
+                let others: Vec<u64> = joins
+                    .iter()
+                    .filter(|j| j.primary == t.id.0)
+                    .map(|j| j.task)
+                    .collect();
+                if !others.is_empty() {
+                    let others = crate::questiononce::numbers(&others);
+                    ask = format!("{ask} (also asked by {others})");
+                }
                 out.push((
                     format!("question:{}", t.id.0),
                     "needs_you".into(),
