@@ -55,7 +55,7 @@ fn file(d: &Arc<mason_daemon::Daemon>) -> u64 {
         .effects
         .iter()
         .find_map(|e| match e {
-            mason_engine::Effect::TaskCreated { task } => Some(task.0),
+            Effect::TaskCreated { task } => Some(task.0),
             _ => None,
         })
         .unwrap()
