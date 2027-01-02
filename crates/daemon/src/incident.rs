@@ -54,6 +54,20 @@ pub struct Red<'a> {
     pub urgent: bool,
     /// Join an incident whose names `output` mentions, whatever failed (a diagnosis).
     pub by_mention: bool,
+    /// What a fix task filed for this red repairs, as far as the filer knows (#5055).
+    pub cause: Cause,
+}
+
+/// The landed change behind a red.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cause {
+    /// The filer does not know: the landing of the incident's first bad commit, if it is one.
+    #[default]
+    FirstBad,
+    /// The filer knows the batch.
+    Batch(u64, crate::fix_cause::How),
+    /// The filer looked and could not tell: record nothing.
+    Unknown,
 }
 
 impl<'a> Red<'a> {
@@ -68,6 +82,7 @@ impl<'a> Red<'a> {
             evidence: String::new(),
             urgent: true,
             by_mention: false,
+            cause: Cause::default(),
         }
     }
 }
@@ -764,14 +779,19 @@ pub fn report(
             }
             _ => None,
         };
+        let mut filed = None;
         let joined = joined.or_else(|| {
             let task = emit(d, red.project, make()?)?;
             list[at].fix = Some(task);
             list[at].state = Status::Open;
+            filed = Some(task);
             Some(task)
         });
         absorb(&mut list[at], red);
         save(d, &project, &list);
+        if let Some(task) = filed {
+            note_cause(d, task, red, &list[at].first_bad);
+        }
         return joined;
     }
     if older_than_a_close(d, &list, red) {
@@ -787,7 +807,22 @@ pub fn report(
     let task = emit(d, red.project, make()?)?;
     open_new(&mut list, Some(task), red);
     save(d, &project, &list);
+    if let Some(i) = list.last() {
+        note_cause(d, task, red, &i.first_bad);
+    }
     Some(task)
+}
+
+/// Record what the newly filed fix task `task` repairs.
+fn note_cause(d: &Daemon, task: u64, red: &Red, first_bad: &str) {
+    use crate::fix_cause::{self, How};
+    match red.cause {
+        Cause::FirstBad => {
+            fix_cause::of_commit(d, red.project, task, first_bad, How::FirstBad);
+        }
+        Cause::Batch(batch, how) => fix_cause::of_batch(d, red.project, task, batch, how),
+        Cause::Unknown => {}
+    }
 }
 
 /// Was `red` seen at a commit that the commit which closed its matching incident descends from?

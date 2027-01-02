@@ -912,6 +912,28 @@ fn lift_proved(
     }
 }
 
+/// The landing (batch and the head it moved the base to) that brought `commit` to `p`'s base.
+pub(crate) fn landing_at(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    commit: &str,
+) -> Option<(u64, String)> {
+    let rows = d.store.batches(Some(&p.id), 500).ok()?;
+    let landed = |b: &&mason_store::BatchRow| !b.landed.is_empty() && !b.head.is_empty();
+    if let Some(b) = rows.iter().filter(landed).find(|b| b.head == commit) {
+        return Some((b.id, b.head.clone()));
+    }
+    rows.iter()
+        .filter(landed)
+        .find(|b| {
+            !b.base_tip.is_empty()
+                && git::is_ancestor(&p.path, &b.base_tip, commit)
+                && git::is_ancestor(&p.path, commit, &b.head)
+                && b.base_tip != commit
+        })
+        .map(|b| (b.id, b.head.clone()))
+}
+
 /// The base as batch `batch` found it when it pushed `commit`: what its landing is measured
 /// against. `commit^1` is not it for a batch of several tasks, or one that folded in a moved
 /// base (its first parent is then the batch's own tree). Without a record, `commit^1`.
@@ -26358,6 +26380,14 @@ impl Runner {
         red.error = &first;
         red.output = &output;
         red.evidence = format!("Also red: {reason}");
+        // Which landing the fix repairs (#5055): the only one, or the one the bisect found.
+        red.cause = if range.len() == 1 {
+            crate::incident::Cause::Batch(cb, crate::fix_cause::How::FirstBad)
+        } else if pinned {
+            crate::incident::Cause::Batch(cb, crate::fix_cause::How::Bisect)
+        } else {
+            crate::incident::Cause::Unknown
+        };
         let known = || {
             held_fix.or_else(|| {
                 d.world().ok().and_then(|w| {
@@ -26597,21 +26627,7 @@ impl Runner {
 
     /// The landing that moved the base to `commit`, or past it.
     fn landing_of(&self, commit: &str) -> Option<(u64, String)> {
-        let p = self.project();
-        let rows = self.d.store.batches(Some(&p.id), 500).ok()?;
-        let landed = |b: &&mason_store::BatchRow| !b.landed.is_empty() && !b.head.is_empty();
-        if let Some(b) = rows.iter().filter(landed).find(|b| b.head == commit) {
-            return Some((b.id, b.head.clone()));
-        }
-        rows.iter()
-            .filter(landed)
-            .find(|b| {
-                !b.base_tip.is_empty()
-                    && git::is_ancestor(&p.path, &b.base_tip, commit)
-                    && git::is_ancestor(&p.path, commit, &b.head)
-                    && b.base_tip != commit
-            })
-            .map(|b| (b.id, b.head.clone()))
+        landing_at(&self.d, self.project(), commit)
     }
 
     /// Whether the names of `red` are red at `commit`.
@@ -27167,6 +27183,7 @@ impl Runner {
             red.error = &first;
             red.output = &output;
             red.evidence = format!("Also red: {reason}");
+            red.cause = crate::incident::Cause::Batch(batch_id, crate::fix_cause::How::FirstBad);
             let known = || {
                 d.world().ok().and_then(|w| {
                     crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
