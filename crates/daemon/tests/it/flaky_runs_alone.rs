@@ -106,7 +106,7 @@ fn start(edit: &str) -> W {
     let log = s.data_dir.parent().unwrap().join("runs");
     let run = format!(
         "unset MASON_TEST_ENGINE MASON_SHARD MASON_SHARDS MASON_PREBUILT MASON_EMIT_MANIFEST MASON_RUN_JSON\n\
-         PATH=\"$PWD/bin:$PATH\" python3 -I '{}/test-shard.py' --run-json run.json -- cargo test --lib \"$@\"\n",
+         PATH=\"$PWD/bin:$PATH\" python3 -I '{}/test-shard.py' --run-json run.json --shard 1 -- cargo test --lib \"$@\"\n",
         scripts()
     );
     let exe = FAKE_EXE.replace("LOG", &log.display().to_string());
