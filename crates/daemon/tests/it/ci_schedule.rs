@@ -842,6 +842,11 @@ fn failures_on_a_commit_develop_has_left_are_rerun_and_then_a_new_run_is_dispatc
     assert!(tasks(&d).is_empty(), "{say}");
     let say = follow_moved(&d, pid, &f, &mut r);
     assert!(r.follow.is_empty());
+    assert_eq!(
+        f.calls().iter().filter(|c| *c == "rerun 7").count(),
+        1,
+        "{say}"
+    );
     assert_eq!(tasks(&d).len(), 1, "{say}");
     let said = dispatch_as(
         &d,
@@ -1106,6 +1111,7 @@ fn a_red_run_on_a_commit_develop_has_left_is_rerun_once_at_that_commit() {
     let moved = repo_at("newsha", None);
     let said = follow(&d, pid, &spec(6), "nightly", &f, &moved, &mut r, 1_000);
     assert!(said.contains("rerunning"), "{said}");
+    assert!(!said.contains("superseded"), "{said}");
     assert_eq!(decode(&r.follow).unwrap().phase, Phase::Await2);
     assert_eq!(f.calls().iter().filter(|c| *c == "rerun 7").count(), 1);
     // No verdict and no task before the rerun has answered.
@@ -1123,8 +1129,51 @@ fn a_red_run_on_a_commit_develop_has_left_is_rerun_once_at_that_commit() {
     assert_eq!(rows[0].verdict, "red");
     assert!(rows[0].finished_ms > 0);
     assert!(rows[0].link.ends_with("/7"), "{}", rows[0].link);
+    assert!(!rows[0].note.contains("not rerun"), "{}", rows[0].note);
     assert!(rows[0].red.contains("alpha/linux"), "{}", rows[0].red);
     assert!(rows[0].red.contains("beta/linux"), "{}", rows[0].red);
+}
+
+#[test]
+fn a_flaky_job_beside_one_that_never_passes_is_cut_off_not_green() {
+    let (_s, d, pid) = start();
+    open_row_of(&d, "tipsha", 1);
+    let f = Fake::default();
+    finished(
+        &f,
+        7,
+        &[("alpha/linux", "failure"), ("beta/linux", "timed_out")],
+        &[("alpha/linux", "success"), ("beta/linux", "timed_out")],
+    );
+    let mut r = row();
+    r.follow = following(7, 500);
+    follow_moved(&d, pid, &f, &mut r);
+    let rows = d.store.full_tests("scratch", "nightly").unwrap();
+    assert_eq!(rows[0].verdict, "cut off");
+    assert!(rows[0].finished_ms > 0);
+    let ts = tasks(&d);
+    assert_eq!(ts.len(), 1);
+    assert!(ts[0].title.contains("alpha"), "{}", ts[0].title);
+}
+
+#[test]
+fn a_job_cut_off_first_and_green_on_the_rerun_leaves_the_night_green() {
+    let (_s, d, pid) = start();
+    open_row_of(&d, "tipsha", 1);
+    let f = Fake::default();
+    finished(
+        &f,
+        7,
+        &[("alpha/linux", "failure"), ("beta/linux", "cancelled")],
+        &[("alpha/linux", "success"), ("beta/linux", "success")],
+    );
+    let mut r = row();
+    r.follow = following(7, 500);
+    follow_moved(&d, pid, &f, &mut r);
+    assert_eq!(
+        d.store.full_tests("scratch", "nightly").unwrap()[0].verdict,
+        "green"
+    );
 }
 
 #[test]

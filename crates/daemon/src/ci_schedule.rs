@@ -1706,9 +1706,17 @@ fn classify_and_file(
                 .iter()
                 .any(|l| !warned.contains_key(&l.job) && !alone.cleared.contains(&l.job))
         });
+    // Green only when every job ended green, on the first attempt or the rerun (a warning or a
+    // test that passes alone aside): a job that never passed is not hidden by a flaky one.
+    let never_passed = grouped.unfinished > 0
+        || jobs.iter().any(|j| {
+            !j.conclusion.as_deref().is_some_and(is_green)
+                && !warned.contains_key(&j.name)
+                && !alone.cleared.contains(&j.name)
+        });
     let verdict = if real_red {
         full::RED
-    } else if grouped.groups.is_empty() && grouped.infra + grouped.unfinished > 0 {
+    } else if never_passed {
         full::CUT_OFF
     } else {
         full::GREEN
