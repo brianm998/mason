@@ -8247,6 +8247,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Refine => "refine",
         StepKind::Judge => "judge",
         StepKind::Challenge => "challenge",
+        StepKind::Errand => "triage",
         StepKind::ReleaseSetup
         | StepKind::CiSetup
         | StepKind::NewProject
@@ -8363,6 +8364,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Refine
             | StepKind::Judge
             | StepKind::Challenge
+            | StepKind::Errand
             | StepKind::Steps
             | StepKind::ReleaseSetup
             | StepKind::CiSetup
@@ -10559,6 +10561,15 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
             if earlier.is_none() && !c.alt {
                 crate::agentrun::offer_grant(&workflow_request(c), &mut card);
             }
+            // A card that only asks the owner to run or check something is tried first
+            // (#5061). It changes `card` only by adding what was tried.
+            let errand = match earlier {
+                None if !c.alt => crate::errand::before_asking(c, &mut card),
+                _ => None,
+            };
+            if !still_open(c) {
+                return;
+            }
             crate::movedcard::record(&c.d, task, &mason_adapter_api::card::hash(&card.to_text()));
             // Asked once per project (#5060): a project fact answers it, or it joins the open
             // card that already asks it.
@@ -10583,6 +10594,8 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
             }
             if let Some(fact) = &fact {
                 crate::questiononce::answer_with_fact(&c.d, task, fact);
+            } else if let Some(done) = errand {
+                crate::errand::answer(&c.d, task, &card, &done);
             }
             if let Some(prev) = earlier {
                 let w = c.d.world().ok();
@@ -13664,7 +13677,7 @@ mod check_view_tests {
 }
 
 /// The unit of `agent-script` a script run holds (`[resource.agent-script]`, one by default).
-fn script_slot(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
+pub(crate) fn script_slot(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
     let slot = crate::agentscript::SLOT;
     c.d.broker
         .declare(slot, c.def.resources.get(slot).copied().unwrap_or(1));
@@ -13682,7 +13695,7 @@ fn script_slot(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> 
 }
 
 /// What this step run may run with `run_script`.
-fn script_request(c: &Ctx) -> crate::agentscript::Request {
+pub(crate) fn script_request(c: &Ctx) -> crate::agentscript::Request {
     crate::agentscript::Request {
         d: c.d.clone(),
         project: c.project.clone(),
@@ -13695,7 +13708,7 @@ fn script_request(c: &Ctx) -> crate::agentscript::Request {
 }
 
 /// What this step run may start with `run_workflow`.
-fn workflow_request(c: &Ctx) -> crate::agentrun::Request {
+pub(crate) fn workflow_request(c: &Ctx) -> crate::agentrun::Request {
     crate::agentrun::Request {
         d: c.d.clone(),
         project: c.project.clone(),

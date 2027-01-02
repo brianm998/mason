@@ -123,6 +123,11 @@ pub fn candidates(d: &Daemon, task: TaskId) -> Vec<(TaskId, Card, String)> {
         .collect()
 }
 
+/// Whether an open card of another task of the project already asks what `card` asks.
+pub fn asked_already(d: &Daemon, task: TaskId, card: &Card) -> bool {
+    candidates(d, task).iter().any(|(_, c, _)| same(card, c))
+}
+
 /// `task` is about to ask `card`: join it to the open card that asks the same, if there is one.
 /// Called with [`gate`] held and before the question is recorded.
 pub fn join_open(d: &Daemon, task: TaskId, card: &Card) -> Option<TaskId> {

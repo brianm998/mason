@@ -677,6 +677,7 @@ pub fn reads_user_settings_only(step: StepKind) -> bool {
             | StepKind::Critique
             | StepKind::Judge
             | StepKind::Challenge
+            | StepKind::Errand
     )
 }
 
