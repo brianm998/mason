@@ -103,6 +103,33 @@ pub struct ExploreClose {
     pub at_ms: u64,
 }
 
+/// A short fact about a project, from an answer the owner gave (#5060).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FactRow {
+    /// Set by the store.
+    pub id: u64,
+    pub project: String,
+    /// What the prompts and the owner read.
+    pub text: String,
+    /// The answer alone: what a later question is answered with.
+    pub answer: String,
+    /// The question it answered, and that question's key.
+    pub question: String,
+    pub qkey: String,
+    pub who: String,
+    pub at_ms: u64,
+}
+
+/// A task whose question joins another task's open card (#5060). It holds while both cards
+/// still have these hashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinRow {
+    pub task: u64,
+    pub hash: String,
+    pub primary: u64,
+    pub primary_hash: String,
+}
+
 /// A deferred answer to a failed task's diagnosis card (#2518).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeferredRow {
@@ -5894,6 +5921,96 @@ impl Store {
                     r.why,
                     r.at_ms as i64
                 ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Keep a fact; it replaces the project's fact about the same question. Its id.
+    pub fn add_fact(&self, r: &FactRow) -> Result<u64, StoreError> {
+        let r = r.clone();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM project_facts WHERE project = ?1 AND (question = ?2 OR (?3 != '' AND qkey = ?3))",
+                params![r.project, r.question, r.qkey],
+            )?;
+            c.execute(
+                "INSERT INTO project_facts(project, text, answer, question, qkey, who, at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![r.project, r.text, r.answer, r.question, r.qkey, r.who, r.at_ms as i64],
+            )?;
+            Ok(c.last_insert_rowid() as u64)
+        })
+    }
+
+    /// A project's facts, newest first.
+    pub fn facts(&self, project: &str) -> Result<Vec<FactRow>, StoreError> {
+        let project = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT id, project, text, answer, question, qkey, who, at_ms FROM project_facts WHERE project = ?1 ORDER BY at_ms DESC, id DESC",
+            )?;
+            let rows = st.query_map(params![project], |r| {
+                Ok(FactRow {
+                    id: r.get::<_, i64>(0)? as u64,
+                    project: r.get(1)?,
+                    text: r.get(2)?,
+                    answer: r.get(3)?,
+                    question: r.get(4)?,
+                    qkey: r.get(5)?,
+                    who: r.get(6)?,
+                    at_ms: r.get::<_, i64>(7)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Forget a project's fact. False if it has no fact of that id.
+    pub fn remove_fact(&self, project: &str, id: u64) -> Result<bool, StoreError> {
+        let project = project.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM project_facts WHERE project = ?1 AND id = ?2",
+                params![project, id as i64],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
+    pub fn put_question_join(&self, r: &JoinRow, now_ms: u64) -> Result<(), StoreError> {
+        let r = r.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO question_joins(task, hash, primary_task, primary_hash, at_ms) VALUES (?1,?2,?3,?4,?5)",
+                params![r.task as i64, r.hash, r.primary as i64, r.primary_hash, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Every join, oldest first.
+    pub fn question_joins(&self) -> Result<Vec<JoinRow>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT task, hash, primary_task, primary_hash FROM question_joins ORDER BY at_ms, task",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok(JoinRow {
+                    task: r.get::<_, i64>(0)? as u64,
+                    hash: r.get(1)?,
+                    primary: r.get::<_, i64>(2)? as u64,
+                    primary_hash: r.get(3)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    pub fn clear_question_join(&self, task: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM question_joins WHERE task = ?1",
+                params![task as i64],
             )
             .map(|_| ())
         })

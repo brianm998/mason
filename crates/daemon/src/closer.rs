@@ -15,6 +15,10 @@
 //! agent's `fixed_by` commit is on the base tip and was not in any commit the red was seen at, or
 //! the task it duplicates has landed. Green test records after the red prove it too (decision
 //! 4569).
+//!
+//! A task an agent filed is also closed with no card when `fixed_by` landed on the base after the
+//! task was filed and touches a file its body names. The card of any other close raises no
+//! `needs_you` alert ([`quiet`]), unless the owner filed the task (decision 4779).
 
 use crate::daemon::{now_ms, Daemon};
 use crate::jobs::Ctx;
@@ -54,6 +58,20 @@ fn filed_for_a_red(body: &str) -> bool {
 
 fn short_window(trust: TrustSource, body: &str) -> bool {
     trust == TrustSource::OwnerAgent || filed_for_a_red(body)
+}
+
+/// Is the task's open question an explorer's close that may wait out its window unannounced
+/// (decision 4779)? Its card recommends closing, and closing drops no work the owner asked for:
+/// the owner did not file the task, or it was filed for a red.
+pub(crate) fn quiet(d: &Daemon, t: &Task) -> bool {
+    (t.trust != TrustSource::Owner || filed_for_a_red(&t.body))
+        && matches!(d.store.explore_close(t.id.0), Ok(Some(_)))
+        && crate::attention::card_of(d, t).is_some_and(|(c, _)| {
+            c.key == "explore-close"
+                && c.options
+                    .iter()
+                    .any(|o| o.recommended && o.label == CLOSE_NOW)
+        })
 }
 
 /// How long the owner has to veto: tasks MASON or its agents filed get the short window.
@@ -112,6 +130,68 @@ fn fixes_the_red(c: &Ctx, body: &str, fixed_by: &str) -> bool {
         && seen
             .iter()
             .all(|s| commit(s).is_some_and(|s| !git::is_ancestor(repo, &fix, &s)))
+}
+
+/// The words of `body` that can name a file: a path as it stands in the repository, or its
+/// end from some directory on. A bare word or file name does not count, unless it is the whole
+/// path of a file at the root.
+fn paths_named(body: &str) -> impl Iterator<Item = &str> {
+    body.split(|c: char| !(c.is_ascii_alphanumeric() || "_./-".contains(c)))
+        .map(|w| w.trim_start_matches("./").trim_end_matches('.'))
+        .filter(|w| !w.is_empty())
+}
+
+/// Did `fixed_by` land on the base after the task was filed, changing a file its body names, and
+/// in none of the commits a red was seen at? A git read that fails answers no.
+fn landed_since_filing(c: &Ctx, body: &str, fixed_by: &str) -> bool {
+    let Some(filed) =
+        c.d.world()
+            .ok()
+            .and_then(|w| w.tasks.get(&c.task).map(|t| t.enqueued_at.0 / 1000))
+    else {
+        return false;
+    };
+    let repo = &c.project.path;
+    let commit = |rev: &str| git::rev_parse(repo, rev).ok().map(|s| s.trim().to_string());
+    let (Some(fix), Some(tip)) = (commit(fixed_by), commit(&c.project.base_ref())) else {
+        return false;
+    };
+    if !git::is_ancestor(repo, &fix, &tip) {
+        return false;
+    }
+    // The base as it was when the task was filed: a commit made earlier on a branch, and merged
+    // since, landed after it.
+    let before = format!("--min-age={filed}");
+    let Ok(then) = git::run(repo, &["rev-list", "-1", "--first-parent", &before, &tip]) else {
+        return false;
+    };
+    let then = then.trim();
+    if !then.is_empty() && git::is_ancestor(repo, &fix, then) {
+        return false;
+    }
+    if seen_at(body)
+        .iter()
+        .any(|s| commit(s).is_none_or(|s| git::is_ancestor(repo, &fix, &s)))
+    {
+        return false;
+    }
+    // Against the first parent, so a merge counts everything it brought in.
+    let parent = format!("{fix}^1");
+    let Ok(changed) = git::run(
+        repo,
+        &["diff", "--name-only", "--no-renames", &parent, &fix],
+    ) else {
+        return false;
+    };
+    changed.lines().any(|file| {
+        paths_named(body).any(|named| {
+            file == named
+                || named.contains('/')
+                    && file
+                        .strip_suffix(named)
+                        .is_some_and(|dir| dir.ends_with('/'))
+        })
+    })
 }
 
 /// Every test the body names: its "- `name`" lines and its "Failing:" lines, outside quoted
@@ -176,14 +256,23 @@ fn green_since(c: &Ctx, body: &str) -> Option<String> {
     shown
 }
 
-/// Why this close of a red-fix task needs no card, when MASON can check that for itself, and
-/// the commit that proves the red fixed, if it is a commit that does.
+/// Why this close needs no card, when MASON can check that for itself, and the commit that
+/// proves the work done, if it is a commit that does.
 fn proven(
     c: &Ctx,
     body: &str,
     close: &ExploreClose,
     fixed_by: Option<&str>,
 ) -> Option<(String, Option<String>)> {
+    let by_agent = c.trust == TrustSource::OwnerAgent;
+    if let Some(sha) = fixed_by.filter(|s| by_agent && is_hash(s)) {
+        if landed_since_filing(c, body, sha) {
+            let why = format!(
+                "{sha} landed on the base after the task was filed and changes a file it names"
+            );
+            return Some((why, Some(sha.to_string())));
+        }
+    }
     if !filed_for_a_red(body) {
         return None;
     }

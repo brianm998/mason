@@ -1738,6 +1738,13 @@ const STEPS: &[&str] = &[
      ALTER TABLE flaky ADD COLUMN base_output TEXT;",
     // (#4841) Why a quarantined test flaked, as its fix task's commit named it. Additive.
     "ALTER TABLE quarantine ADD COLUMN cause TEXT NOT NULL DEFAULT '';",
+    // (#5060) What the owner told a project once, and the tasks whose question joins another
+    // task's open card. Additive.
+    "CREATE TABLE project_facts(id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
+         text TEXT NOT NULL, answer TEXT NOT NULL, question TEXT NOT NULL, qkey TEXT NOT NULL,
+         who TEXT NOT NULL, at_ms INTEGER NOT NULL);
+     CREATE TABLE question_joins(task INTEGER PRIMARY KEY, hash TEXT NOT NULL,
+         primary_task INTEGER NOT NULL, primary_hash TEXT NOT NULL, at_ms INTEGER NOT NULL);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

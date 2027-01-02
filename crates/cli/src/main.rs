@@ -194,7 +194,7 @@ mason: command-line client for the MASON pipeline
   mason task priority <id> urgent|high|normal|low   owner only; re-ranks its waiting requests and landing place
   mason task budget <id> [--raise]    the task's LLM use against its limits; --raise (owner only) doubles them and lets a held task go on
   mason task update-priority <id> urgent|normal   owner only; urgent: its landing takes the daemon's own update over at once
-  mason task answer <id> <option number | 1,3 | text> [--context TEXT] [--steps-file F] [--card HASH] [--as NAME]
+  mason task answer <id> <option number | 1,3 | text> [--context TEXT] [--steps-file F] [--remember] [--card HASH] [--as NAME]
                                       answer the open question or a failed task's diagnosis card (a multi-select card takes 1,3);
                                       the options are listed with the recommended one first; free text (Other) comes last, below the options;
                                       --context adds your words to the answer; the card's hash guards against a stale one;
@@ -320,6 +320,7 @@ mason: command-line client for the MASON pipeline
   mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10, the tasks in flight not counting those waiting to land; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
   mason project fix P KEY                 start a strong-tier diagnosis of a red problem (the Fix button)
+  mason project facts P                   what the owner told a project; `facts remove P ID` forgets one
   mason project answer P KEY OPTION [--route tasks|deep|strong] [--context TEXT]
                                           answer a problem's card; a code change goes by the route
   mason project test-groups P             the test groups: border, steps, on red, tests, estimated time
@@ -1922,9 +1923,58 @@ fn main() {
             }
         }
         "project" => {
-            let sub = a
-                .pos()
-                .unwrap_or_else(|| die("project what? reload, rename, problems, fix or answer"));
+            let sub = a.pos().unwrap_or_else(|| {
+                die("project what? reload, rename, problems, fix, answer or facts")
+            });
+            if sub == "facts" {
+                // What the owner has told a project (#5060): list, or remove one.
+                let opt = a.opt("--project");
+                let first = a.pos();
+                if first.as_deref() == Some("remove") {
+                    let project = opt.or_else(|| a.pos()).unwrap_or_else(|| {
+                        die("which project? mason project facts remove PROJECT ID")
+                    });
+                    let id: u64 = a
+                        .pos()
+                        .and_then(|v| v.trim_start_matches('#').parse().ok())
+                        .unwrap_or_else(|| die("which fact? its number (mason project facts)"));
+                    finish(&a);
+                    act_as_owner();
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/projects/{project}/facts/remove"),
+                        Some(&json!({"id": id})),
+                    ));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    println!("{project}: removed fact #{id}");
+                    return;
+                }
+                let project = opt
+                    .or(first)
+                    .unwrap_or_else(|| die("which project? mason project facts NAME"));
+                finish(&a);
+                act_as_owner();
+                let r = or_die(d.call("GET", &format!("/projects/{project}/facts"), None));
+                if json_out {
+                    return println!("{r:#}");
+                }
+                let rows = r["facts"].as_array().cloned().unwrap_or_default();
+                if rows.is_empty() {
+                    println!("{project}: no facts");
+                }
+                for f in &rows {
+                    println!(
+                        "#{:<4} {}  (asked: {}; from {})",
+                        f["id"],
+                        f["text"].as_str().unwrap_or(""),
+                        f["question"].as_str().unwrap_or(""),
+                        f["who"].as_str().unwrap_or("?"),
+                    );
+                }
+                return;
+            }
             if sub == "problems" {
                 // Every red problem of a project and who is on it (task 3290).
                 let project = a
@@ -5989,6 +6039,7 @@ fn main() {
                             .unwrap_or_else(|_| die("--after takes a task number"))
                     });
                     let cancel_wait = a.flag("--cancel-wait");
+                    let remember = a.flag("--remember");
                     let (reason, answer) =
                         answer_words(&mut a, answer_literal).unwrap_or_else(|e| die(&e));
                     if let Some(why) = reason {
@@ -6024,6 +6075,9 @@ fn main() {
                         }
                         if let Some(m) = after {
                             body["after"] = json!(m);
+                        }
+                        if remember {
+                            body["remember"] = json!(true);
                         }
                         let r = or_die(d.call("POST", &format!("/tasks/{id}/answer"), Some(&body)));
                         let lead = if after.is_some() {

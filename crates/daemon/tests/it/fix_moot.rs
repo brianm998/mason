@@ -408,6 +408,32 @@ fn a_close_of_the_owners_own_task_still_asks() {
 }
 
 #[test]
+fn a_close_of_an_agent_filed_task_naming_a_later_commit_on_its_files_closes_without_a_card() {
+    let (_s, d) = closing_world(|s| {
+        std::fs::create_dir_all(s.repo.join("src")).unwrap();
+        std::fs::write(s.repo.join("src/button.rs"), "fn button() {}\n").unwrap();
+        sh(&s.repo, &["add", "src/button.rs"]);
+        // Dated after the filing below, whatever second the test runs in.
+        let later = mason_daemon::daemon::now_ms() / 1000 + 3600;
+        let out = std::process::Command::new("git")
+            .current_dir(&s.repo)
+            .env("GIT_COMMITTER_DATE", format!("@{later} +0000"))
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["commit", "-qm", "add the button"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        sh(&s.repo, &["push", "-q", "origin", "HEAD:main"]);
+        already_done(sh(&s.repo, &["rev-parse", "HEAD"]).trim())
+    });
+    let body = "Please add a button in `src/button.rs`.";
+    let t = file_task_as(&d, "a button", body, false, TrustSource::OwnerAgent, false);
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(task_of(&d, t).landed, Some(LandedOutcome::ClosedNoChange));
+    assert_eq!(d.store.explore_close(t.0).unwrap(), None);
+}
+
+#[test]
 fn a_duplicate_of_a_landed_task_closes_without_a_card() {
     let s = Scratch::new("true", happy_script());
     let d = s.start();
