@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::explain::{explain, WaitCause};
+use crate::plan::{measured, History, UNKNOWN_EXPECTED_MS};
 use crate::plan::{
     plan, Capacity, CompilePace, CpuGate, DiskGate, HeatCeiling, Holder, Kind, LandingIdle, Needs,
     Plan, PolicyGate, Request, StallGate, ThermalGate, World, COMPILE,
 };
 use crate::rank::{Class, ClassOrder, Rank};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const EPOCH_MASK: u64 = (1 << 21) - 1;
 
@@ -43,7 +45,16 @@ pub struct Ledger {
     landing_keep_idle_ms: Option<u64>,
     /// When a scheduling pass last saw an unlanded batch (or the first pass).
     landing_seen: Option<u64>,
+    /// The last measured holds of each set of needs (#5045).
+    history: History,
+    /// Holders released since the last pass: (needs, granted at). The next pass measures them.
+    ended: Vec<(Needs, u64)>,
+    /// Holders taken out of band: their `since` is not when they began, so they measure nothing.
+    adopted: BTreeSet<u64>,
 }
+
+/// How many measured holds are kept for one set of needs.
+const HISTORY_KEPT: usize = 5;
 
 /// A wait the owner should hear about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,12 +276,22 @@ impl Ledger {
         }
     }
 
+    /// How long a request or holder of `needs` is taken to last when a waiting exclusive
+    /// request asks what may still run: its estimate, else its measured time, else
+    /// [`UNKNOWN_EXPECTED_MS`].
+    pub fn assumed_ms(&self, needs: &Needs, expected_ms: Option<u64>) -> u64 {
+        expected_ms
+            .or_else(|| measured(&self.history, needs))
+            .unwrap_or(UNKNOWN_EXPECTED_MS)
+    }
+
     /// A holder that already runs (adopted after a restart, or one the caller
     /// took out of band). It counts against capacity like any other.
     pub fn adopt(&mut self, needs: Needs, label: &str, now: u64) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.note_grant(&needs, now);
+        self.adopted.insert(id);
         self.holders.push(Holder {
             id,
             needs,
@@ -374,10 +395,21 @@ impl Ledger {
         if self.landing_seen.is_none() || self.landing_active() {
             self.landing_seen = Some(now);
         }
+        for (needs, since) in std::mem::take(&mut self.ended) {
+            let times = self
+                .history
+                .entry((needs.exclusive, needs.amounts))
+                .or_default();
+            times.push(now.saturating_sub(since));
+            if times.len() > HISTORY_KEPT {
+                times.remove(0);
+            }
+        }
         let (landing_keep, landing_idle) = self.landing_keep_at(now);
         let p = plan(
             &World {
                 now,
+                history: &self.history,
                 capacity: &self.capacity,
                 holders: &self.holders,
                 free_memory_mb,
@@ -508,6 +540,11 @@ impl Ledger {
     /// Drop a holder or a waiting request. `false` if there was no such id.
     pub fn release(&mut self, id: u64) -> bool {
         let before = self.holders.len() + self.waiting.len();
+        if !self.adopted.remove(&id) {
+            if let Some(h) = self.holders.iter().find(|h| h.id == id) {
+                self.ended.push((h.needs.clone(), h.since));
+            }
+        }
         self.holders.retain(|h| h.id != id);
         self.waiting.retain(|r| r.id != id);
         before != self.holders.len() + self.waiting.len()
@@ -565,6 +602,7 @@ impl Ledger {
         plan(
             &World {
                 now,
+                history: &self.history,
                 capacity: &self.capacity,
                 holders: &self.holders,
                 free_memory_mb,
