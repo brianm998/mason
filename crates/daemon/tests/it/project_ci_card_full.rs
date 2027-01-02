@@ -227,3 +227,54 @@ fn a_full_run_cancelled_by_a_newer_dispatch_is_passed_over() {
     assert_eq!(c.full_state, "");
     assert_eq!(c.state, "green");
 }
+
+#[test]
+fn the_card_counts_green_nights_of_the_last_seven() {
+    let w = world_with(
+        CFG,
+        &|_| {
+            "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nat = \"03:00\"\n".into()
+        },
+        &[],
+    );
+    assert!(card(&w).full_nights.is_empty(), "no night on record");
+    let add = |trigger: &str, verdict: &str| {
+        let id =
+            w.d.store
+                .add_full_test(&mason_store::FullTestRow {
+                    project: "scratch".into(),
+                    schedule: "nightly".into(),
+                    commit: FULL.into(),
+                    trigger: trigger.into(),
+                    started_ms: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+        if !verdict.is_empty() {
+            w.d.store.finish_full_test(id, 2, verdict, "").unwrap();
+        }
+    };
+    // Oldest first: the first two nights are older than the last seven.
+    for v in [
+        "green", "green", "red", "green", "green", "cut off", "green", "red", "green",
+    ] {
+        add("nightly", v);
+    }
+    // Neither a run somebody asked for nor one still going is a night.
+    add("manual", "green");
+    add("nightly", "");
+
+    let want = "full run green on 4 of the last 7 nights";
+    assert_eq!(card(&w).full_nights, vec![want.to_string()]);
+
+    let projects = w.d.projects();
+    let p = projects.values().find(|p| p.id == "scratch").unwrap();
+    let spec = p
+        .schedules()
+        .into_iter()
+        .find(|s| s.name == "nightly")
+        .unwrap();
+    let view = mason_daemon::ci_schedule::full_view(&w.d, p, &spec);
+    assert_eq!(view["nights"], want);
+    assert!(view["line"].as_str().unwrap().contains(want), "{view}");
+}
