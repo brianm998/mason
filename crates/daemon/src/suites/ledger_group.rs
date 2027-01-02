@@ -46,11 +46,15 @@ impl RerunGroups {
         true
     }
 
-    /// Close the group of `project` (its lease is held): the tasks in it, leader first. Later
-    /// arrivals open a group of their own.
-    pub fn close(&self, me: usize, project: &str) -> Vec<u64> {
+    /// Close the group of `project` that `leader` leads (its lease is held): the tasks in it,
+    /// leader first. Later arrivals open a group of their own, which only their leader closes: a
+    /// re-run that ends must not take the group of the next one, which still waits for its lease.
+    pub fn close(&self, me: usize, project: &str, leader: u64) -> Vec<u64> {
         let mut g = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        match g.iter().position(|x| x.0 == me && x.1 == project) {
+        match g
+            .iter()
+            .position(|x| x.0 == me && x.1 == project && x.2.first() == Some(&leader))
+        {
             Some(i) => g.remove(i).2,
             None => vec![],
         }

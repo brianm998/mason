@@ -34,10 +34,13 @@ fail() { echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m task progress "$
 echo "== setup: a repository, a direct-ci project, and a fake GitHub with an unfinished CI"
 mkdir -p "$root/gh" "$root/c/projects"
 echo '[]' > "$root/gh/issues.json"
-cat > "$root/gh/runs.json" <<'JSON'
-[{"id": 101, "name": "pr-gate", "status": "in_progress", "conclusion": null},
- {"id": 102, "name": "macOS", "status": "in_progress", "conclusion": null}]
+# A direct-ci batch's CI reads count only the runs on its own mason/ci ref (ceb25df53f), so the
+# runs are served from ci-runs.json: the fake puts the candidate's branch in place of `@ci`.
+cat > "$root/gh/ci-runs.json" <<'JSON'
+[{"id": 101, "name": "pr-gate", "head_branch": "@ci", "status": "in_progress", "conclusion": null},
+ {"id": 102, "name": "macOS", "head_branch": "@ci", "status": "in_progress", "conclusion": null}]
 JSON
+echo "$root/origin.git" > "$root/gh/origin-path"
 # The finished, unsuccessful job is `cancelled`, not `failure`: since #264 a failed job in a
 # running CI makes it red at once, which would end the wait this script watches. A cancelled
 # job still counts as failed in the progress.
