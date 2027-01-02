@@ -209,6 +209,9 @@ class ProjectViewTest {
         assertEquals("https://github.com/o/r/actions/runs/9", c.fullLink)
         assertTrue(c.fullTone.redBackground)
         assertEquals("", CiCardContent.of(ci("green")).fullLine)
+        val nights = "full run green on 4 of the last 7 nights"
+        assertEquals(nights, CiCardContent.of(ci("green").copy(full_nights = listOf(nights))).fullLine)
+        assertEquals("${c.fullLine}\n$nights", CiCardContent.of(s.copy(full_nights = listOf(nights)), nowMs = 1_000_000_000L).fullLine)
         // A settled run is worded by the daemon and is neither red nor green.
         val settled = CiCardContent.of(s.copy(full_state = "settled", full_line = "Full run on a1ad6d7 was red"))
         assertEquals("Full run on a1ad6d7 was red", settled.fullLine)

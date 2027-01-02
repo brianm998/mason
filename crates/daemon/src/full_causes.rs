@@ -249,27 +249,13 @@ pub struct Run<'a> {
     pub sha: &'a str,
     pub base: &'a str,
     pub schedule: &'a str,
-    /// The failed jobs were rerun and failed again.
-    pub rerun: bool,
 }
 
 impl Run<'_> {
-    pub fn what(&self) -> &'static str {
-        if self.rerun {
-            "red twice"
-        } else {
-            "red"
-        }
-    }
-
-    fn how(&self) -> &'static str {
-        if self.rerun {
-            "failed on the first attempt and again when the failed jobs were rerun once"
-        } else {
-            "failed on the first attempt; develop had moved past the run's commit, so they were not \
-             rerun. Check that each still fails on the current head before fixing it"
-        }
-    }
+    /// The failed jobs were rerun and failed again: a run is judged only after its rerun.
+    const WHAT: &'static str = "red twice";
+    const HOW: &'static str =
+        "failed on the first attempt and again when the failed jobs were rerun once";
 
     fn facts(&self, units: &[Unit]) -> String {
         format!(
@@ -294,12 +280,12 @@ impl Run<'_> {
     pub fn cause(&self, u: &Unit, range: &str) -> (String, String) {
         let short = full::short(self.sha);
         let title = match &u.names[..] {
-            [one] => format!("{one} fails on {short}, {} on {}", self.what(), self.base),
+            [one] => format!("{one} fails on {short}, {} on {}", Self::WHAT, self.base),
             many => format!(
                 "{}: {} tests fail on {short}, {} on {}",
                 many[0],
                 many.len(),
-                self.what(),
+                Self::WHAT,
                 self.base
             ),
         };
@@ -309,7 +295,7 @@ impl Run<'_> {
              numbers and hashes are masked, so they are taken as one cause:\n\n`{}`\n\n{}\n{}\n\n\
              Output of `{}`:\n```\n{}\n```\n\n{}",
             u.names.len(),
-            self.how(),
+            Self::HOW,
             u.line,
             list(&u.names),
             self.facts(one),
@@ -326,7 +312,7 @@ impl Run<'_> {
             "{} more causes fail on {}, {} on {}",
             units.len(),
             full::short(self.sha),
-            self.what(),
+            Self::WHAT,
             self.base
         );
         let causes: String = units
@@ -342,7 +328,7 @@ impl Run<'_> {
         let body = format!(
             "These causes are over the limit on tasks for one run, so they share this one. Their \
              tests {}.\n\n{causes}{}\n\n{}",
-            self.how(),
+            Self::HOW,
             self.facts(units),
             self.footer(range, units)
         );

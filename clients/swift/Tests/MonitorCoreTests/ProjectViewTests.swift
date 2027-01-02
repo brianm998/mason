@@ -193,6 +193,12 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertEqual(c.fullLink?.absoluteString, "https://github.com/o/r/actions/runs/9")
         XCTAssertTrue(c.fullTone.redBackground)
         XCTAssertEqual(CiCardContent(ci("green")).fullLine, "")
+        var nights = ci("green")
+        nights.fullNights = ["full run green on 4 of the last 7 nights"]
+        XCTAssertEqual(CiCardContent(nights).fullLine, "full run green on 4 of the last 7 nights")
+        nights.fullState = "settled"; nights.fullLine = "Full run on a1ad6d7 was red"
+        XCTAssertEqual(CiCardContent(nights).fullLine,
+                       "Full run on a1ad6d7 was red\nfull run green on 4 of the last 7 nights")
         // A settled run is worded by the daemon and is neither red nor green.
         s.fullState = "settled"; s.fullLine = "Full run on a1ad6d7 was red"
         let settled = CiCardContent(s)
