@@ -1208,16 +1208,7 @@ fn follow_moved(d: &Arc<Daemon>, pid: ProjectId, f: &Fake, r: &mut ScheduleRow) 
     let moved = repo_at("newsha", None);
     let mut said = vec![];
     for i in 0..6 {
-        said.push(follow(
-            d,
-            pid,
-            &spec(6),
-            "nightly",
-            f,
-            &moved,
-            r,
-            1_000 + i,
-        ));
+        said.push(follow(d, pid, &spec(6), "nightly", f, &moved, r, 1_000 + i));
         if r.follow.is_empty() {
             break;
         }

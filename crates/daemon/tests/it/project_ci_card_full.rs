@@ -232,9 +232,7 @@ fn a_full_run_cancelled_by_a_newer_dispatch_is_passed_over() {
 fn the_card_counts_green_nights_of_the_last_seven() {
     let w = world_with(
         CFG,
-        &|_| {
-            "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nat = \"03:00\"\n".into()
-        },
+        &|_| "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nat = \"03:00\"\n".into(),
         &[],
     );
     assert!(card(&w).full_nights.is_empty(), "no night on record");

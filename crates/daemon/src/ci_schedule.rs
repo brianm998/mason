@@ -1581,13 +1581,7 @@ fn title_of(workflow: &str, g: &Group, base: &str) -> String {
     }
 }
 
-fn body_of(
-    name: &str,
-    workflow: &str,
-    g: &Group,
-    run: &WorkflowRun,
-    base: &str,
-) -> String {
+fn body_of(name: &str, workflow: &str, g: &Group, run: &WorkflowRun, base: &str) -> String {
     let keys: Vec<String> = g
         .legs
         .iter()
@@ -1962,10 +1956,7 @@ fn file_groups(
     for g in &sel.file {
         filings.push(Filing {
             title: title_of(workflow, g, base),
-            body: format!(
-                "{}\n\n{range}",
-                body_of(name, workflow, g, run, base)
-            ),
+            body: format!("{}\n\n{range}", body_of(name, workflow, g, run, base)),
             priority: Priority::Low,
             units: vec![],
             jobs: g.legs.iter().map(|l| l.job.clone()).collect(),
