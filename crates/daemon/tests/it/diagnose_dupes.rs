@@ -9,6 +9,7 @@
 
 use crate::support;
 use mason_core::*;
+use mason_daemon::diagcause;
 use mason_daemon::diagnose;
 use mason_daemon::proposals::{self, Filing};
 use mason_daemon::Daemon;
@@ -108,6 +109,44 @@ fn applying_a_duplicate_file_task_waits_on_the_open_task_and_retries() {
         "{said}"
     );
     assert_eq!(d.world().unwrap().tasks.len(), before, "no task was filed");
+}
+
+#[test]
+fn a_cause_card_waits_on_the_open_task_for_each_of_its_tasks() {
+    let (_s, d) = world();
+    let a = file_task(&d, "Some failing work");
+    let b = file_task(&d, "Other failing work");
+    wait_for("the failures", 180, || {
+        [a, b]
+            .iter()
+            .all(|t| task_of(&d, *t).state == State::Failed)
+    });
+    let open = owner_ticket(&d);
+    let stored = json!({"kind": "cause", "tasks": [a.0, b.0]}).to_string();
+    d.store
+        .add_diagnosis(a.0, "compound", &stored, "pending", 1, 0)
+        .unwrap();
+    let row = d.store.diagnoses(None).unwrap().remove(0);
+    let args = json!({"actions": [
+        {"action": "file_task", "project": "scratch", "title": TITLE,
+         "body": "actool crashes on macos-15.",
+         "evidence": "crates/daemon/src/jobs.rs:1 the test-gui job crashes in actool"}]});
+    let before = d.world().unwrap().tasks.len();
+    let said = diagcause::apply_all(&d, &row, &[a.0, b.0], "compound", &args, None).unwrap();
+    assert!(
+        said.contains(&format!("#{} already covers it", open.0)),
+        "{said}"
+    );
+    assert_eq!(d.world().unwrap().tasks.len(), before, "no task was filed");
+    let mut waiting: Vec<(u64, u64)> = d
+        .store
+        .diagnosis_waits()
+        .unwrap()
+        .into_iter()
+        .map(|w| (w.0, w.1))
+        .collect();
+    waiting.sort();
+    assert_eq!(waiting, [(a.0, open.0), (b.0, open.0)]);
 }
 
 #[test]
