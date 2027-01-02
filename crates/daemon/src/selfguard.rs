@@ -826,6 +826,11 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str, set: protect::ProtectSet) -> Gat
     if hash.starts_with("p:") {
         let _ = d.store.rebind_hold_head(c.task.0, &hash, head);
     }
+    // The owner's waiver follows its findings, not the diff (#2794, #5060): a further commit that
+    // adds no new or larger removal, and touches no other protected hunk, does not ask again.
+    if owner_decides && carry_waiver(c, &cfg, set, &ch, &found, head, &hash) {
+        return Gate::Go;
+    }
     if owner_decides {
         // An approval that no longer matches says what moved, instead of asking cold.
         if let Ok(Some(old)) = d.store.hold(c.task.0) {
@@ -910,6 +915,52 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str, set: protect::ProtectSet) -> Gat
             .approve_hold(c.task.0, crate::submit::REVIEWED, now_ms());
     }
     Gate::Go
+}
+
+/// Move an approved waiver on to `head` and `hash` if it still covers every weakening finding
+/// and the protected files changed are the ones it was given for. Without this the next gate
+/// would replace the hold with an unapproved one and the waiver would be asked for again.
+fn carry_waiver(
+    c: &Ctx,
+    cfg: &SelfCfg,
+    set: protect::ProtectSet,
+    ch: &Change,
+    found: &protect::Inspection,
+    head: &str,
+    hash: &str,
+) -> bool {
+    let d = &c.d;
+    let Ok(Some(old)) = d.store.hold(c.task.0) else {
+        return false;
+    };
+    let Some(by) = old.approved_by.clone() else {
+        return false;
+    };
+    if (old.head == head && old.diff_hash == hash)
+        || !waiver_covers_findings(d, c.task, &found.weakening)
+    {
+        return false;
+    }
+    // The waiver was for one set of protected hunks; any other needs its own approval.
+    if !found.protected.is_empty() {
+        let paths: Vec<String> = found.protected.iter().map(|(p, _)| p.clone()).collect();
+        let Ok(then) = change_of(&c.project, &old.head) else {
+            return false;
+        };
+        let before = protect::inspect_changed_in(set, &then.files, &then.diff, &cfg.protect);
+        if before.protected.len() != found.protected.len()
+            || protect::protected_diff_hash(&then.diff, &paths)
+                != protect::protected_diff_hash(&ch.diff, &paths)
+        {
+            return false;
+        }
+    }
+    // The waived list stays as the owner gave it.
+    let _ = d.store.clear_hold(c.task.0);
+    d.store
+        .put_hold(c.task.0, head, hash, &old.reasons, now_ms())
+        .is_ok()
+        && d.store.approve_hold(c.task.0, &by, now_ms()).is_ok()
 }
 
 /// The strong reviewing model judges a protected change before the owner is asked (#2939).
