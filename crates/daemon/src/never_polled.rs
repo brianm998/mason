@@ -8,7 +8,7 @@
 //! run at all is [`silent_pass`]'s, which restarts it once per attempt up to [`SILENT_CAP`].
 
 use crate::daemon::Daemon;
-use mason_core::{State, StepRunId, TaskId};
+use mason_core::{Activity, State, StepRunId, TaskId};
 use mason_engine::World;
 use std::sync::Arc;
 
@@ -117,6 +117,13 @@ pub(crate) fn life_ms(
 /// The reason a silent test step's automatic restart is recorded with.
 pub const SILENT_REASON: &str = "silent test step: no run open and no wait, restarted";
 
+/// The reason the restart of a testing task with no step run is recorded with.
+pub const NO_RUN_REASON: &str =
+    "no test run: the task was in testing with no open step run and no wait, restarted";
+
+/// How long a testing task has no open run before its test step is started again.
+pub const NO_RUN_MS: u64 = 30 * 60_000;
+
 /// Is a step with this run and wait silent: neither live nor waiting? A step waiting for a place
 /// is not (#3189).
 pub(crate) fn is_silent(live: &Option<String>, waiting: &Option<String>) -> bool {
@@ -134,7 +141,7 @@ pub(crate) fn silent_restarts(d: &Daemon, task: u64, now: u64) -> usize {
         .auto_retry_reasons_since(task, since)
         .unwrap_or_default()
         .iter()
-        .filter(|r| *r == SILENT_REASON)
+        .filter(|r| *r == SILENT_REASON || *r == NO_RUN_REASON)
         .count()
 }
 
@@ -263,6 +270,57 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
                     p.set_message(&format!("{note}; restart refused: {reason}"), at)
                 });
                 tracing::warn!(task = t.id.0, error = %e.0["error"], "silent test restart refused");
+            }
+        }
+    }
+    done
+}
+
+/// Start the test step of each testing task that has had no open step run, no queue entry and
+/// no wait for [`NO_RUN_MS`]: nothing else would, and [`silent_pass`] looks only at an open run.
+/// Counted with the silent restarts against [`SILENT_CAP`]. Returns the tasks restarted.
+pub fn unstarted_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
+    let mut done = vec![];
+    for t in w.tasks.values().filter(|t| t.state == State::Testing) {
+        // A held, paused or waiting task is not idle by mistake.
+        if w.open_run(t.id).is_some() || !matches!(t.activity, Activity::Running | Activity::Idle) {
+            continue;
+        }
+        // Since it entered testing or its last run began, whichever is later.
+        let since = w
+            .step_runs
+            .values()
+            .filter(|r| r.task == t.id)
+            .map(|r| r.started_at.0)
+            .fold(t.state_entered_at.0, u64::max);
+        if now.saturating_sub(since) < NO_RUN_MS || silent_restarts(d, t.id.0, now) >= SILENT_CAP {
+            continue;
+        }
+        let facts = crate::restartguard::facts_at(d, w, t, now);
+        if facts.approval
+            || facts.queued_to_land
+            || facts.batch.is_some()
+            || !is_silent(&facts.live, &facts.waiting)
+        {
+            continue;
+        }
+        let ask = crate::http::RetryAsk {
+            to: Some("test".into()),
+            seen: Some(crate::http::latest_run(w, TaskId(t.id.0))),
+            restart: true,
+            message: Some(NO_RUN_REASON.into()),
+            auto: true,
+            ..Default::default()
+        };
+        let at = d.clock.stamp();
+        match crate::http::retry_task_at(d, t.id.0, ask, now) {
+            Ok((to, step)) => {
+                let _ = d.store.record_auto_retry(t.id.0, at, NO_RUN_REASON);
+                tracing::info!(task = t.id.0, ?to, %step, "started a test step with no run");
+                done.push(t.id.0);
+            }
+            Err((_, e)) => {
+                tracing::warn!(task = t.id.0, error = %e.0["error"], "no-run restart refused");
             }
         }
     }

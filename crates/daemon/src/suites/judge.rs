@@ -1865,6 +1865,14 @@ pub fn still_running(output: &str) -> Vec<String> {
     slow
 }
 
+/// Whether every failing name of a run cut at its limit was still running at the kill (true
+/// when none failed): none of them gave a result, so the cut is no red round. A test that
+/// failed before the cut has a result line and is not listed as running.
+pub fn only_running_at_kill(failing: &[String], output: &str) -> bool {
+    let still = still_running(output);
+    failing.iter().all(|f| still.contains(f))
+}
+
 /// Whether a run cut at its time limit is not this task's red: the kill output names at least one
 /// still-running test, and every still-running and every failing name is excused. A timeout that
 /// names nothing stays red, because an unnamed hang could hide a real failure.
