@@ -251,7 +251,7 @@ pub fn prompt(what: &str, facts: &str, answer: &Value) -> String {
         "You are the challenger. Another session read the facts below about {what} and \
          submitted the answer after them. Your job is to try to DISPROVE its recommendation, not \
          to agree with it. Check counterfactuals with the files in your working directory and the \
-         state tools (task_state, batch_state, node_state):\n\
+         state tools (task_state, batch_state, node_state, slot_state):\n\
          - Does the same failure appear on tasks that do not share the suspected cause?\n\
          - Is the same job or test red at the base, before the suspected change?\n\
          - Did the metric move before the suspected change, or was it already recovering?\n\

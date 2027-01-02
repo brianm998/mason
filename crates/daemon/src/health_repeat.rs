@@ -2,9 +2,9 @@
 
 //! Questions a health session asked the owner and nobody answered (task 1986, s1770).
 //!
-//! A `needs_owner` session that times out used to free its keys, so the next check opened a new
-//! session on the same finding and asked the same question again. A key of a session that ended
-//! `timed_out` less than [`REPEAT_MS`] ago stays handled while the finding's text equals the
+//! A finding whose question nobody answers would open a new session on each check and ask it
+//! again. A key of a session that filed a card (`carded`; `timed_out` in older rows) less than
+//! [`REPEAT_MS`] ago, with no `answered` row, stays handled while the finding's text equals the
 //! `evidence` row written when the session took it up. The questions such sessions asked go into
 //! the next prompt, so a session opened on a changed finding knows what was already asked.
 
@@ -18,7 +18,14 @@ pub const REPEAT_MS: u64 = 12 * 3_600_000;
 /// Handled rows are written when a session opens, up to a TTL before it times out.
 const LOOKBACK_MS: u64 = 86_400_000;
 /// The row kinds this module reads.
-const KINDS: [&str; 4] = ["timed_out", "evidence", "handled", "verdict"];
+const KINDS: [&str; 6] = [
+    "timed_out",
+    "carded",
+    "answered",
+    "evidence",
+    "handled",
+    "verdict",
+];
 
 /// What a finding says, for telling whether it changed since a session handled it. Runs of
 /// digits are folded to `N`: ages and counts grow every check and are not a change of fact.
@@ -45,18 +52,26 @@ pub fn finding_text(f: &Finding) -> String {
     out
 }
 
-/// Sessions that ended `timed_out` less than `horizon` before `now`.
-fn timed_out(rows: &[HealthRow], now: u64, horizon: u64) -> Vec<u64> {
+/// Sessions that asked less than `horizon` before `now` and have no answer.
+fn unanswered(rows: &[HealthRow], now: u64, horizon: u64) -> Vec<u64> {
     rows.iter()
-        .filter(|r| r.kind == "timed_out" && now.saturating_sub(r.at_ms) < horizon)
+        .filter(|r| {
+            matches!(r.kind.as_str(), "carded" | "timed_out")
+                && now.saturating_sub(r.at_ms) < horizon
+        })
         .filter_map(|r| r.session)
+        .filter(|s| {
+            !rows
+                .iter()
+                .any(|r| r.kind == "answered" && r.session == Some(*s))
+        })
         .collect()
 }
 
-/// Keys of `findings` that a recently timed-out session handled with the same text: they stay
+/// Keys of `findings` that a session with a recent unanswered question handled with the same text: they stay
 /// handled, so the owner is not asked the same question again.
 pub fn held_keys(findings: &[Finding], rows: &[HealthRow], now: u64, horizon: u64) -> Vec<String> {
-    let timed = timed_out(rows, now, horizon);
+    let timed = unanswered(rows, now, horizon);
     if timed.is_empty() {
         return vec![];
     }
@@ -75,10 +90,10 @@ pub fn held_keys(findings: &[Finding], rows: &[HealthRow], now: u64, horizon: u6
         .collect()
 }
 
-/// The questions recently timed-out sessions asked about any of `keys`, oldest first, at most
+/// The recent unanswered questions about any of `keys`, oldest first, at most
 /// three, each once.
 pub fn questions(rows: &[HealthRow], keys: &[&str], now: u64, horizon: u64) -> Vec<(u64, String)> {
-    let timed = timed_out(rows, now, horizon);
+    let timed = unanswered(rows, now, horizon);
     let mut out: Vec<(u64, String)> = Vec::new();
     for v in rows.iter().filter(|r| r.kind == "verdict") {
         let Some(sid) = v.session.filter(|s| timed.contains(s)) else {

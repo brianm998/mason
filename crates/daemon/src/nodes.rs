@@ -154,7 +154,7 @@ pub fn reconnect_due(lost: bool, last_at_ms: Option<u64>, now_ms: u64) -> bool {
 }
 
 /// Whether an address is on this Mac: a relay or tunnel, not the node itself.
-fn is_loopback(addr: &str) -> bool {
+pub(crate) fn is_loopback(addr: &str) -> bool {
     let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost" || host == "::1" || host.starts_with("127.")

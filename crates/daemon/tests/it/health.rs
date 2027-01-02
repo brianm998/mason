@@ -90,6 +90,18 @@ fn wait_verdict(d: &Arc<Daemon>, sid: u64) {
     });
 }
 
+/// The proposed tasks that carry a health card still waiting for the owner.
+fn cards(d: &Arc<Daemon>) -> Vec<mason_core::Task> {
+    let w = d.world().unwrap();
+    d.store
+        .diagnoses(None)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.verdict == "health" && r.status == "pending")
+        .map(|r| w.tasks[&mason_core::TaskId(r.task)].clone())
+        .collect()
+}
+
 pub(crate) fn later() -> u64 {
     mason_daemon::daemon::now_ms() + 10 * H
 }
@@ -111,7 +123,7 @@ fn a_stuck_task_starts_one_session_and_a_second_tick_starts_none() {
     let s = d.store.owner_session(sid).unwrap().unwrap();
     assert_eq!((s.kind.as_str(), s.task), ("health", None));
     wait_verdict(&d, sid);
-    // Not again: the same findings are within their cooldown and a session is open.
+    // Not again: the same findings are within their cooldown and their card waits.
     let again = health::tick(&d, now + 60_000);
     assert!(again.fresh.is_empty(), "{:?}", again.fresh);
     assert!(again.session.is_none());
@@ -122,8 +134,9 @@ fn a_stuck_task_starts_one_session_and_a_second_tick_starts_none() {
             .iter()
             .filter(|s| s.kind == "health")
             .count(),
-        1
+        0
     );
+    assert_eq!(cards(&d).len(), 1);
     // The history says what happened.
     let h = health::history_json(&d, 20);
     let kinds: Vec<&str> = h["history"]
@@ -139,30 +152,16 @@ fn a_stuck_task_starts_one_session_and_a_second_tick_starts_none() {
 }
 
 #[test]
-fn needs_owner_raises_a_banner_with_the_session_and_ending_it_removes_it() {
+fn needs_owner_raises_no_banner_and_leaves_no_session_open() {
     let (_s, d, _t, _g) = world(json!([submit(json!({
         "summary": "stuck",
         "needs_owner": {"question": "Cancel the slow task?", "recommendation": "Cancel it"}
     }))]));
     let sid = health::tick(&d, later()).session.unwrap();
     wait_verdict(&d, sid);
-    let w = d.world().unwrap();
-    let ctx = Ctx::new(&d, &w);
-    let h = ctx.header("");
-    let b = h
-        .banners
-        .iter()
-        .find(|b| b.kind == "health")
-        .expect("a health banner");
-    assert_eq!(b.session, sid);
-    assert!(b.text.contains("Cancel the slow task?"), "{}", b.text);
-    // The sidebar panel lists it, waiting for the owner.
-    let a = h.active_sessions.iter().find(|a| a.id == sid).unwrap();
-    assert_eq!(
-        (a.kind.as_str(), a.label.as_str(), a.waiting),
-        ("health", "Pipeline health", true)
-    );
-    mason_daemon::usersession::end(&d, sid, "brian").unwrap();
+    wait_for("the session to end", 60, || {
+        d.store.owner_session(sid).unwrap().unwrap().state == "ended"
+    });
     let w = d.world().unwrap();
     let h = Ctx::new(&d, &w).header("");
     assert!(h.banners.iter().all(|b| b.kind != "health"));
@@ -370,7 +369,7 @@ fn a_direct_fix_to_a_protected_path_still_waits_for_the_owner() {
 }
 
 /// The stage's exit flow, as `scripts/exit/s432.sh` runs it: a stuck task, one tick, a session,
-/// `needs_owner` with its banner and count, `proposed` with its proposal, the end of the session.
+/// `needs_owner` with its card, `proposed` with its proposal, the end of the session.
 #[test]
 fn exit_flow_stuck_task_session_banner_proposal_end() {
     let (_s, d, t, _g) = world(json!([submit(json!({
@@ -387,12 +386,11 @@ fn exit_flow_stuck_task_session_banner_proposal_end() {
         let w = d.world().unwrap();
         Ctx::new(d, &w).header("")
     };
-    let h = view(&d);
-    assert!(h
-        .banners
-        .iter()
-        .any(|b| b.kind == "health" && b.session == sid));
-    assert_eq!(h.active_sessions.len(), 1, "Active sessions (1)");
+    wait_for("the session to end", 60, || {
+        d.store.owner_session(sid).unwrap().unwrap().state == "ended"
+    });
+    assert!(view(&d).active_sessions.is_empty());
+    assert_eq!(cards(&d).len(), 1);
     // The session proposes a fix for the finding.
     let before = d.store.proposals_in(&id).unwrap().len();
     health::apply(
@@ -406,7 +404,6 @@ fn exit_flow_stuck_task_session_banner_proposal_end() {
         later(),
     );
     assert_eq!(d.store.proposals_in(&id).unwrap().len(), before + 1);
-    mason_daemon::usersession::end(&d, sid, "brian").unwrap();
     let h = view(&d);
     assert!(h.banners.iter().all(|b| b.kind != "health"));
     assert!(h.active_sessions.is_empty());
@@ -500,14 +497,37 @@ fn health_facts_total_a_steps_capacity_waits_from_the_log() {
 }
 
 #[test]
-fn a_needs_owner_session_does_not_block_a_new_finding_and_times_out() {
-    let ask = submit(json!({"summary": "s",
-        "needs_owner": {"question": "Cancel?", "recommendation": "Cancel it"}}));
+fn a_session_that_needs_a_decision_ends_with_a_card_and_does_not_wait() {
+    let ask = submit(json!({"summary": "a gate holds the task",
+        "needs_owner": {"question": "Cancel?", "recommendation": "Cancel it",
+            "alternatives": ["Wait for it"], "evidence": ["the gate is shut"]}}));
     let (_s, d, t, _g) = world(json!([ask.clone(), ask]));
     let now = later();
     let sid = health::tick(&d, now).session.unwrap();
     wait_verdict(&d, sid);
-    // A second task stalls: a different key, so a new session starts although #sid is open.
+    wait_for("the session to end", 60, || {
+        d.store.owner_session(sid).unwrap().unwrap().state == "ended"
+    });
+    let carded = cards(&d);
+    assert_eq!(carded.len(), 1);
+    assert_eq!(carded[0].state, mason_core::State::Proposed);
+    let (card, hash) = mason_daemon::attention::card_of(&d, &carded[0]).expect("a card");
+    assert_eq!(card.ask, "Cancel?");
+    let options: Vec<(&str, bool)> = card
+        .options
+        .iter()
+        .map(|o| (o.label.as_str(), o.recommended))
+        .collect();
+    assert_eq!(options, [("Cancel it", true), ("Wait for it", false)]);
+    let key = format!("stuck:task:{}", t.0);
+    assert!(
+        card.evidence.iter().any(|e| e == "the gate is shut")
+            && card.evidence.iter().any(|e| e.starts_with(&key)),
+        "{:?}",
+        card.evidence
+    );
+
+    // A second task stalls: its finding is looked at, the carded one is not asked again.
     let t2 = file_task_as(
         &d,
         "Slow two",
@@ -519,65 +539,49 @@ fn a_needs_owner_session_does_not_block_a_new_finding_and_times_out() {
     wait_state(&d, t2, mason_core::State::Developing, 60);
     let tick = health::tick(&d, now + 60_000);
     assert!(
-        tick.fresh.contains(&format!("stuck:task:{}", t2.0)),
+        tick.fresh.contains(&format!("stuck:task:{}", t2.0)) && !tick.fresh.contains(&key),
         "{:?}",
         tick.fresh
     );
-    assert!(!tick.fresh.contains(&format!("stuck:task:{}", t.0)));
-    let sid2 = tick.session.expect("a new session starts");
-    assert_ne!(sid, sid2);
-    // Both verdicts are written (apply() has finished) before the late tick.
-    wait_for("the second verdict", 60, || {
-        d.store.health_since(&["verdict"], 0).unwrap().len() >= 2
-            && d.store
-                .owner_session(sid2)
-                .unwrap()
-                .is_some_and(|s| s.state == "open")
-    });
-    // Past the TTL both waiting sessions end as timed_out and their keys are fresh again.
-    let late = now + 3 * H;
-    let tick = health::tick(&d, late);
-    assert!(
-        !tick.fresh.contains(&format!("stuck:task:{}", t.0)),
-        "still held"
-    );
-    // Past health_repeat::REPEAT_MS (12 h) the key is fresh again.
+    wait_for("the second card", 60, || cards(&d).len() == 2);
+    // However long the card waits.
     let tick = health::tick(&d, now + 16 * H);
-    for id in [sid, sid2] {
-        assert_eq!(d.store.owner_session(id).unwrap().unwrap().state, "ended");
-    }
-    assert!(!d.store.health_since(&["timed_out"], 0).unwrap().is_empty());
-    assert!(
-        tick.fresh.contains(&format!("stuck:task:{}", t.0)),
-        "{:?}",
-        tick.fresh
+    assert!(!tick.fresh.contains(&key), "{:?}", tick.fresh);
+
+    // The owner's answer is recorded and closes the card.
+    mason_daemon::attention::answer(&d, carded[0].id, "1", &hash, "brian").unwrap();
+    assert_eq!(task_of(&d, carded[0].id).state, mason_core::State::Canceled);
+    let answered = d.store.health_since(&["answered"], 0).unwrap();
+    assert_eq!(answered.len(), 1);
+    assert_eq!(
+        (answered[0].session, answered[0].detail.as_str()),
+        (Some(sid), "Cancel it")
     );
 }
 
 #[test]
-fn a_timed_out_question_is_not_asked_again_and_the_prompt_names_it() {
+fn a_carded_question_is_not_asked_again_and_the_prompt_names_it() {
     let ask = submit(json!({"summary": "s",
         "needs_owner": {"question": "Cancel the slow one?", "recommendation": "Cancel it"}}));
-    let (_s, d, t, _g) = world_cfg(
-        json!([ask.clone(), ask]),
-        "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
-        |c| c.health.needs_owner_ttl_m = 0,
-    );
+    let (_s, d, t, _g) = world(json!([ask.clone(), ask]));
     let now = later();
     let sid = health::tick(&d, now).session.unwrap();
     wait_verdict(&d, sid);
-    // The session times out on the next tick; its key stays handled.
-    let tick = health::tick(&d, now + H);
-    assert_eq!(d.store.owner_session(sid).unwrap().unwrap().state, "ended");
+    // Dropped without an answer (the owner rejects the proposed task): the key stays handled.
+    wait_for("the card", 60, || cards(&d).len() == 1);
+    d.emit(mason_core::EventKind::Canceled {
+        task: cards(&d)[0].id,
+        delete_branch: false,
+    })
+    .unwrap();
+    let tick = health::tick(&d, now + 5 * H);
     assert!(tick.session.is_none(), "{tick:?}");
     assert!(!tick.fresh.contains(&format!("stuck:task:{}", t.0)));
-    let tick = health::tick(&d, now + 2 * H);
-    assert!(tick.session.is_none());
     // The prompt for a later session carries the earlier question.
-    let (_x, findings) = health::report(&d, now + 2 * H);
+    let (_x, findings) = health::report(&d, now + 5 * H);
     let key = format!("stuck:task:{}", t.0);
     let fresh: Vec<_> = findings.iter().filter(|f| f.key == key).cloned().collect();
-    let p = health::prompt(&d, &findings, &fresh, now + 2 * H);
+    let p = health::prompt(&d, &findings, &fresh, now + 5 * H);
     assert!(p.contains("no answer: Cancel the slow one?"), "{p}");
 }
 
