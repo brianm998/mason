@@ -143,6 +143,11 @@ fn start() -> W {
 
 /// The run of `sha` with these jobs was rerun and has finished: judge and file it.
 fn judge(w: &W, max: usize, sha: &str, jobs: &[Job]) -> String {
+    judge_at(w, max, sha, sha, jobs)
+}
+
+/// [`judge`] with develop's head at `tip`.
+fn judge_at(w: &W, max: usize, sha: &str, tip: &str, jobs: &[Job]) -> String {
     let host = Fake {
         sha: sha.into(),
         jobs: jobs
@@ -186,7 +191,7 @@ fn judge(w: &W, max: usize, sha: &str, jobs: &[Job]) -> String {
         &ci,
         "nightly",
         &host,
-        &Tip(sha.into()),
+        &Tip(tip.into()),
         &mut row,
         1_000,
     )
@@ -342,6 +347,32 @@ fn every_red_script_of_a_full_test_is_in_the_ledger() {
     let now = mason_daemon::daemon::now_ms();
     let tally = mason_daemon::attention::known_red_tally(&w.d, &w.d.world().unwrap(), now);
     assert!(tally.is_empty(), "{tally:?}");
+}
+
+#[test]
+fn reds_of_a_commit_develop_has_left_are_filed_but_not_entered_in_the_ledger() {
+    let w = start();
+    let jobs = [(
+        "exit-scripts (ubuntu-latest, 1)",
+        "failure",
+        shard(&with(&ids(100, 3), "error: no socket")),
+    )];
+    let said = judge_at(&w, 6, "tipsha", "newsha", &jobs);
+    let t = tasks(&w.d);
+    assert_eq!(t.len(), 1, "{said}");
+    assert!(names(&t[0], &ids(100, 3)), "{}", t[0].body);
+    assert!(
+        t[0].body.contains("still there on the current head"),
+        "{}",
+        t[0].body
+    );
+    // Landing must not excuse a test that may be fixed by now.
+    assert!(ledger(&w.d).is_empty(), "{:?}", ledger(&w.d));
+
+    // The same reds on the head: the open task's tests go in.
+    let said = judge(&w, 6, "tipsha", &jobs);
+    assert_eq!(tasks(&w.d).len(), 1, "{said}");
+    assert_eq!(ledger(&w.d).len(), 3, "{said}");
 }
 
 #[test]

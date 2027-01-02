@@ -2549,6 +2549,9 @@ message CiStatus {
   // The base branch already has a workflow that runs on its pushes or on pull requests (a
   // release-only one does not count).
   bool has_workflow = 14;
+  // "full run green on 5 of the last 7 nights", one per full-run schedule that has run at night
+  // (named when there are several). Shown under the full run's line.
+  repeated string full_nights = 15;
 }
 
 // Where a project's CI setup stands (#4595).
