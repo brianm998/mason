@@ -807,10 +807,12 @@ pub(crate) fn wait_for_approval(
 }
 
 /// The alerts for tasks waiting on an unapproved extension: the owner's card, with the
-/// action that approves it (the same as `POST .../extensions/<name>/approve`).
+/// action that approves it (the same as `POST .../extensions/<name>/approve`). One card per
+/// extension of a project, however many tasks wait on it.
 pub fn approval_alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let Ok(w) = d.world() else { return vec![] };
     let mut out = vec![];
+    let mut carded = std::collections::BTreeSet::new();
     for t in w.tasks.values() {
         let Activity::Waiting(WaitReason::On(why)) = &t.activity else {
             continue;
@@ -823,6 +825,9 @@ pub fn approval_alerts(d: &Daemon) -> Vec<(String, String, String)> {
             .map(|p| p.id.clone())
             .unwrap_or_default();
         let name = why.split_whitespace().nth(1).unwrap_or_default();
+        if !carded.insert((project.clone(), name.to_string())) {
+            continue;
+        }
         out.push((
             format!("extension-approval:{}", t.id.0),
             "needs_you".into(),
