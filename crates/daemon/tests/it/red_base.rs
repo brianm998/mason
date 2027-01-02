@@ -62,6 +62,7 @@ fn batch(log: &str) -> Vec<JobFailure> {
         infra: None,
         log: Some(log.into()),
         url: None,
+        ..Default::default()
     }]
 }
 

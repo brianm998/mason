@@ -158,6 +158,7 @@ impl Source for Host {
                 infra: (*c == "cancelled").then(|| "never got a runner".to_string()),
                 log: None,
                 url: None,
+                ..Default::default()
             })
             .collect()
     }

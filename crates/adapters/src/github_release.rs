@@ -462,7 +462,7 @@ impl GitHubRelease {
     /// real failure.
     fn reason_of(&self, j: &ActionJob) -> Option<String> {
         let c = j.conclusion.as_deref().unwrap_or_default();
-        let reason = crate::ci_infra::judge(c, !j.steps.is_empty(), None, &[])?;
+        let reason = crate::ci_infra::judge(c, !j.steps.is_empty(), None, &[], false)?;
         if reason == NEVER_GOT_A_RUNNER && !self.not_acquired(j.id) {
             return Some("cancelled".into());
         }
