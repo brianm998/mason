@@ -8394,6 +8394,8 @@ struct Evidence {
     cause_runs: Mutex<Vec<CauseRun>>,
     /// Set by the last CI verdict when it was red and every failed job looked like infrastructure.
     ci_infra: Mutex<Option<String>>,
+    /// The last CI red with a failure of its own, for a rerun of it that MASON cancelled.
+    ci_last_red: Mutex<Option<EarlierRed>>,
     /// The runs the search in hand made, oldest first ([`base_proof`] reads them).
     probe_runs: Mutex<Vec<BaseRun>>,
     /// The jobs of the last full CI verdict's red run that are not proven green, red ones
@@ -11858,10 +11860,16 @@ impl Runner {
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .clone();
-                                    let why = format!(
-                                "batch #{batch_id}: CI could not verify it ({infra}); that is the runner's or GitHub's, not a task's: nobody is blamed and the batch waits.{}",
-                                red_links(repo.as_deref(), &pages)
-                            );
+                                    let links = red_links(repo.as_deref(), &pages);
+                                    let why = if infra.starts_with(CANCELLED_BY_MASON) {
+                                        format!(
+                                            "batch #{batch_id}: {infra}; no earlier run of it names what failed: nobody is blamed and the batch waits.{links}"
+                                        )
+                                    } else {
+                                        format!(
+                                            "batch #{batch_id}: CI could not verify it ({infra}); that is the runner's or GitHub's, not a task's: nobody is blamed and the batch waits.{links}"
+                                        )
+                                    };
                                     self.d.landing.raise(
                                         self.pid,
                                         "environment",
@@ -20970,7 +20978,16 @@ impl Runner {
             Some(note) => format!("{e}; {note}"),
             None => e,
         });
-        let r = r?;
+        let (r, carried) = without_cancelled(
+            &mut self
+                .ev
+                .ci_last_red
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            batch,
+            head,
+            r?,
+        );
         let warned = match &r {
             CiState::Red { failed, jobs, .. } => self.ci_jobs_warned(jobs, failed),
             _ => None,
@@ -21000,21 +21017,23 @@ impl Runner {
                     .map(|r| format!(" (reusing CI run {r} of the same commit)"))
                     .unwrap_or_default();
                 let mut notes = vec![format!("CI on {name}: {summary}{reuse}")];
+                notes.extend(carried.map(|c| format!("CI on {name}: {c}")));
                 // Nothing but infrastructure failed: the run says nothing about the change.
                 if all_infra(&jobs) {
-                    *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-                        jobs.iter()
-                            .map(|j| {
-                                format!(
-                                    "{}/{}: {}",
-                                    j.workflow,
-                                    j.job,
-                                    j.infra.as_deref().unwrap_or_default()
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("; "),
-                    );
+                    let each = jobs
+                        .iter()
+                        .map(|j| {
+                            let why = j.infra.as_deref().unwrap_or("cancelled by MASON");
+                            format!("{}/{}: {why}", j.workflow, j.job)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(if jobs.iter().all(|j| j.by_mason) {
+                            format!("{CANCELLED_BY_MASON}: {each}")
+                        } else {
+                            each
+                        });
                     notes.push(format!(
                         "CI on {name}: infra only, not kept; the next batch runs it again"
                     ));
@@ -21066,6 +21085,7 @@ impl Runner {
             .iter()
             .map(|j| match &j.infra {
                 Some(why) => format!("{}/{}: {why}, rerun", j.workflow, j.job),
+                None if j.by_mason => format!("{}/{}: cancelled by MASON", j.workflow, j.job),
                 None => {
                     real = true;
                     format!("{}/{}: real failure, not rerun", j.workflow, j.job)
@@ -28075,6 +28095,7 @@ fn not_verified_state(why: &str) -> (CiState, Vec<mason_adapter_api::service::Ci
                 infra: Some(text),
                 log: None,
                 url: None,
+                ..Default::default()
             }],
         },
         vec![],
@@ -28112,13 +28133,95 @@ fn line_owners<'a>(
     })
 }
 
+/// How the reason of a red starts when MASON's own cancelling is all there is to it.
+const CANCELLED_BY_MASON: &str = "MASON cancelled the run";
+
+/// A CI red that failed for a reason of its own, and what it was of.
+struct EarlierRed {
+    batch: u64,
+    head: String,
+    failed: Vec<String>,
+    jobs: Vec<mason_adapter_api::service::JobFailure>,
+}
+
+/// A job of a run MASON cancelled says nothing about the change. Beside a real failure it is
+/// left out; where nothing else failed, the failures are those of the batch's earlier red of
+/// the same commit, when there is one (the second value then says so).
+fn without_cancelled(
+    earlier: &mut Option<EarlierRed>,
+    batch: u64,
+    head: &str,
+    state: CiState,
+) -> (CiState, Option<String>) {
+    let CiState::Red {
+        mut failed,
+        summary,
+        mut jobs,
+    } = state
+    else {
+        return (state, None);
+    };
+    let mut note = None;
+    if jobs.iter().any(|j| !j.by_mason && j.infra.is_none()) {
+        let is = |j: &mason_adapter_api::service::JobFailure, n: &str| {
+            n == j.job || n == format!("{}/{}", j.workflow, j.job)
+        };
+        failed.retain(|n| {
+            !jobs.iter().any(|j| j.by_mason && is(j, n))
+                || jobs.iter().any(|j| !j.by_mason && is(j, n))
+        });
+        jobs.retain(|j| !j.by_mason);
+        *earlier = Some(EarlierRed {
+            batch,
+            head: head.to_string(),
+            failed: failed.clone(),
+            jobs: jobs.clone(),
+        });
+    } else if jobs.iter().any(|j| j.by_mason) {
+        if let Some(e) = earlier
+            .as_ref()
+            .filter(|e| e.batch == batch && e.head == head)
+        {
+            failed.clone_from(&e.failed);
+            jobs.clone_from(&e.jobs);
+            let tests = ci_failing_tests(&jobs);
+            let each: Vec<String> = failed
+                .iter()
+                .map(|f| match tests.get(f) {
+                    Some(t) => format!("{f} ({})", t.join(", ")),
+                    None => f.clone(),
+                })
+                .collect();
+            note = Some(format!(
+                "MASON cancelled that run; the failures are the earlier run's: {}",
+                each.join("; ")
+            ));
+        }
+    }
+    let state = CiState::Red {
+        failed,
+        summary,
+        jobs,
+    };
+    (state, note)
+}
+
+/// The failing tests a CI job's log names, its colour codes aside.
+pub(crate) fn ci_job_names(log: &str) -> Vec<String> {
+    crate::blame_author::ci_names(&strip_ansi(log))
+}
+
 fn ci_failing_tests(
     jobs: &[mason_adapter_api::service::JobFailure],
 ) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for j in jobs.iter().filter(|j| j.infra.is_none()) {
-        let Some(log) = &j.log else { continue };
-        let names = crate::blame_author::ci_names(&strip_ansi(log));
+        // The adapter's names are from the whole log; `log` is only its end.
+        let names = if j.names.is_empty() {
+            j.log.as_deref().map(ci_job_names).unwrap_or_default()
+        } else {
+            j.names.clone()
+        };
         if names.is_empty() {
             continue;
         }
@@ -30095,6 +30198,7 @@ mod tests {
             infra: infra.map(String::from),
             log: None,
             url: None,
+            ..Default::default()
         };
         let focus = vec!["star tests".to_string()];
         assert_eq!(focus_state(F::Green, &focus), (CiState::Green, vec![]));
@@ -30343,6 +30447,80 @@ error: could not compile `mason-adapters` (lib test) due to 2 previous errors\n"
     }
 
     #[test]
+    fn a_gradle_test_failure_is_no_build_failure_of_the_machine() {
+        let log = "2027-01-01T10:00:00.0Z > Task :app:test\n\
+            2027-01-01T10:00:01.0Z ExportTest > defaultNames() FAILED\n\
+            2027-01-01T10:00:01.1Z     java.lang.AssertionError at ExportTest.kt:708\n\
+            2027-01-01T10:00:02.0Z FAILURE: Build failed with an exception.\n\
+            2027-01-01T10:00:02.1Z Execution failed for task ':app:test'.\n\
+            2027-01-01T10:00:02.2Z > There were failing tests.\n";
+        let jobs = [mason_adapter_api::service::JobFailure {
+            workflow: "ci".into(),
+            job: "Linux".into(),
+            log: Some(log.into()),
+            ..Default::default()
+        }];
+        let vr = crate::suites::OverRun {
+            failed: BTreeSet::from(["Linux".to_string()]),
+            ci_failing: ci_failing_tests(&jobs),
+            notes: vec![format!("{log}** BUILD FAILED **")],
+            ..Default::default()
+        };
+        assert!(!env_build_red(&vr));
+        let named = named_failures(&vr).unwrap();
+        assert!(
+            named["Linux"].iter().any(|t| t.contains("defaultNames")),
+            "{named:?}"
+        );
+        // Names the adapter read beyond the kept log count the same.
+        let cut = [mason_adapter_api::service::JobFailure {
+            workflow: "ci".into(),
+            job: "Linux".into(),
+            names: vec!["ExportTest > defaultNames()".into()],
+            log: Some("BUILD FAILED".into()),
+            ..Default::default()
+        }];
+        assert_eq!(
+            ci_failing_tests(&cut)["Linux"],
+            ["ExportTest > defaultNames()"]
+        );
+    }
+
+    #[test]
+    fn a_job_mason_cancelled_is_left_out_of_a_red() {
+        let job = |name: &str, by_mason: bool| mason_adapter_api::service::JobFailure {
+            workflow: "ci".into(),
+            job: name.into(),
+            by_mason,
+            ..Default::default()
+        };
+        let red = |jobs: Vec<mason_adapter_api::service::JobFailure>| CiState::Red {
+            failed: jobs.iter().map(|j| j.job.clone()).collect(),
+            summary: "CI failed".into(),
+            jobs,
+        };
+        let mut earlier = None;
+        let (state, note) = without_cancelled(
+            &mut earlier,
+            1,
+            "a",
+            red(vec![job("Linux", false), job("macOS", true)]),
+        );
+        assert_eq!(state, red(vec![job("Linux", false)]));
+        assert_eq!(note, None);
+        // Only cancelled jobs: the earlier red of the same batch and commit stands for them.
+        let rerun = || red(vec![job("Linux", true)]);
+        let (state, note) = without_cancelled(&mut earlier, 1, "a", rerun());
+        assert_eq!(state, red(vec![job("Linux", false)]));
+        assert!(note.is_some());
+        // Not of another commit or batch.
+        for (batch, head) in [(1, "b"), (2, "a")] {
+            let (state, note) = without_cancelled(&mut earlier, batch, head, rerun());
+            assert_eq!((state, note), (rerun(), None));
+        }
+    }
+
+    #[test]
     fn a_ci_jobs_failing_tests_name_the_red() {
         let job =
             |job: &str, infra: Option<&str>, log: &str| mason_adapter_api::service::JobFailure {
@@ -30351,6 +30529,7 @@ error: could not compile `mason-adapters` (lib test) due to 2 previous errors\n"
                 infra: infra.map(str::to_string),
                 log: Some(log.into()),
                 url: None,
+                ..Default::default()
             };
         let line = "2026-12-30T12:06:45.8Z Test Case 'ATests.testX' failed (1 seconds)";
         let found = ci_failing_tests(&[

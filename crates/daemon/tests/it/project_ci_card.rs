@@ -113,6 +113,7 @@ impl Source for Host {
             infra: (*self.infra.lock().unwrap()).then(|| "never got a runner".to_string()),
             log: None,
             url: None,
+            ..Default::default()
         }]
     }
 }

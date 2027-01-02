@@ -22,6 +22,7 @@ fn github(api: &str, repo: &str, tok: &str, workflow: Option<String>) -> Result<
     let mut g = GitHub::new(Arc::new(Curl::default()), api, repo, token(tok)?)
         .with_kept(&kept(api, repo, tok));
     g.workflow = workflow;
+    g.names_of = Some(crate::landing::ci_job_names);
     Ok(g)
 }
 

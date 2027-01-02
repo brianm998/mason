@@ -91,6 +91,7 @@ impl FakeHost {
                 infra: None,
                 log: None,
                 url: Some(format!("https://fake-host.example/pr/{n}/checks/{f}")),
+                ..Default::default()
             })
             .collect()
     }
@@ -476,6 +477,15 @@ pub fn parse_status(out: &str) -> CiState {
             let listed = |key: &str| rest.iter().find_map(|l| l.strip_prefix(key)).map(names);
             let infra = listed("infra:");
             let starved = listed("norunner:");
+            // An optional `bymason: a, b` line names the jobs of a run MASON cancelled, and
+            // `names: job=test, job=test` the tests a job's whole log names.
+            let cancelled = listed("bymason:").unwrap_or_default();
+            let named: Vec<(String, String)> = listed("names:")
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|n| n.split_once('='))
+                .map(|(j, t)| (j.to_string(), t.to_string()))
+                .collect();
             let jobs = if infra.is_none() && starved.is_none() {
                 vec![]
             } else {
@@ -492,6 +502,12 @@ pub fn parse_status(out: &str) -> CiState {
                         },
                         log: None,
                         url: None,
+                        names: named
+                            .iter()
+                            .filter(|(j, _)| j == f)
+                            .map(|(_, t)| t.clone())
+                            .collect(),
+                        by_mason: cancelled.contains(f),
                     })
                     .collect()
             };

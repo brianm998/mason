@@ -124,6 +124,7 @@ fn job(name: &str, infra: Option<&str>) -> JobFailure {
         infra: infra.map(String::from),
         log: None,
         url: None,
+        ..Default::default()
     }
 }
 

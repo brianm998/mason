@@ -625,6 +625,61 @@ fn a_mix_names_each_job_and_only_the_failure_job_has_its_log_fetched() {
     assert!(logs[0].url.ends_with("/actions/jobs/12/logs"));
 }
 
+fn failed_lines(log: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|l| l.strip_suffix(" FAILED"))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn a_failed_jobs_names_are_read_from_its_whole_log_not_the_kept_end() {
+    // Line 373 of 500 is in the 400 lines kept; line 50 is not.
+    let text: String = (1..=500)
+        .map(|n| match n {
+            50 => "ExportTest > first() FAILED\n".to_string(),
+            373 => "ExportTest > defaultNames() FAILED\n".to_string(),
+            _ => format!("line {n}\n"),
+        })
+        .collect();
+    let mut script = red_script(&[(11, "Linux", "failure")], vec![(11, redirect(LOG_URL))]);
+    script.as_array_mut().unwrap().push(log_entry(&text));
+    let mut g = judged_gh(script, true);
+    g.gh.names_of = Some(failed_lines);
+    let jobs = jobs_of(g.gh.status("sha1").unwrap());
+    assert_eq!(
+        jobs[0].names,
+        ["ExportTest > first()", "ExportTest > defaultNames()"]
+    );
+    assert_eq!(jobs[0].log.as_deref().unwrap().lines().count(), 400);
+}
+
+#[test]
+fn a_run_mason_cancelled_is_not_judged_as_infrastructure() {
+    use serde_json::json;
+    let url = "https://github.com/o/r/actions/runs/5/job/11";
+    let jobs = json!({"method": "GET", "url": "/actions/runs/5/jobs", "response": ok(json!({
+        "jobs": [{"id": 11, "name": "Linux", "conclusion": "cancelled", "html_url": url,
+                  "steps": [{"name": "build", "conclusion": "success"}]}]}))});
+    let listed = json!({"method": "GET", "url": "/actions/runs?head_sha=sha1", "response": ok(json!({
+        "workflow_runs": [{"id": 5, "name": "pr-gate", "status": "completed", "conclusion": "cancelled"}]}))});
+    let cancel = json!({"method": "POST", "url": "/actions/runs/5/cancel",
+        "response": {"status": 202, "headers": {}, "body": ""}});
+    for by_mason in [false, true] {
+        let mut script = vec![listed.clone(), jobs.clone()];
+        if by_mason {
+            script.insert(0, cancel.clone());
+        }
+        let g = judged_gh(serde_json::Value::Array(script), true);
+        if by_mason {
+            g.gh.cancel_run(5).unwrap();
+        }
+        let job = jobs_of(g.gh.status("sha1").unwrap()).remove(0);
+        assert_eq!(job.by_mason, by_mason);
+        assert_eq!(job.infra.as_deref(), (!by_mason).then_some("cancelled"));
+    }
+}
+
 #[test]
 fn a_job_cancelled_with_no_step_run_never_got_a_runner() {
     let g = judged_gh(red_script(&[(11, "macOS", "cancelled")], vec![]), true);

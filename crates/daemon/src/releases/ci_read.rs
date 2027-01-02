@@ -402,6 +402,7 @@ mod tests {
             infra: infra.map(String::from),
             log: None,
             url: None,
+            ..Default::default()
         }
     }
 

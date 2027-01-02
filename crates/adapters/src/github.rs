@@ -94,7 +94,14 @@ pub struct GitHub {
     /// on the ref. They count in the verdict even when the floor, read before the push, is at
     /// or above them (a daemon that restarted reuses its ref name; #2610).
     adopted: Arc<std::sync::Mutex<std::collections::HashSet<(String, u64)>>>,
+    /// Reads the failing tests a job's whole log names, for `JobFailure::names`.
+    pub names_of: Option<fn(&str) -> Vec<String>>,
+    /// The runs MASON cancelled ([`Kept`]).
+    cancelled: Cancelled,
 }
+
+/// Ids of the runs MASON cancelled.
+type Cancelled = Arc<std::sync::Mutex<std::collections::HashSet<u64>>>;
 
 /// Accounts by a hash of the API address and the token (never the token itself).
 type Logins = Arc<std::sync::Mutex<std::collections::HashMap<u64, String>>>;
@@ -109,6 +116,7 @@ type ReleasePages =
 pub struct Kept {
     logins: Logins,
     release_pages: ReleasePages,
+    cancelled: Cancelled,
 }
 
 /// An issue or pull request as the account-wide listing shows it: enough to see that it changed.
@@ -218,7 +226,12 @@ impl GitHub {
             &self.url(&format!("/actions/runs/{run}/cancel")),
             "{}",
         ))
-        .map(|_| ())
+        .map(|_| ())?;
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(run);
+        Ok(())
     }
 
     pub fn new(http: Arc<dyn Http>, api: &str, repo: &str, token: TokenRef) -> GitHub {
@@ -239,6 +252,8 @@ impl GitHub {
             last_read: Default::default(),
             disowned: Default::default(),
             adopted: Default::default(),
+            names_of: None,
+            cancelled: Default::default(),
         }
     }
 
@@ -246,6 +261,7 @@ impl GitHub {
     pub fn with_kept(mut self, kept: &Kept) -> GitHub {
         self.logins = kept.logins.clone();
         self.release_pages = kept.release_pages.clone();
+        self.cancelled = kept.cancelled.clone();
         self
     }
 
@@ -456,7 +472,7 @@ impl GitHub {
         v.to_string()
     }
 
-    /// A job's log. GitHub answers with a redirect to a signed URL, which is fetched
+    /// A job's whole log. GitHub answers with a redirect to a signed URL, which is fetched
     /// without the token (it is not GitHub's to receive there). Any failure is `None`:
     /// a log that cannot be read does not make a job infrastructure.
     fn job_log(&self, job_id: u64) -> Option<String> {
@@ -477,15 +493,6 @@ impl GitHub {
             }
             _ => return None,
         };
-        // The end of a log is where a job says why it failed.
-        const KEEP: usize = 256 * 1024;
-        if body.len() > KEEP {
-            let mut at = body.len() - KEEP;
-            while !body.is_char_boundary(at) {
-                at += 1;
-            }
-            return Some(body[at..].to_string());
-        }
         Some(body)
     }
 
@@ -502,11 +509,24 @@ impl GitHub {
         let extra = self.infra.clone().unwrap_or_default();
         // The log is read for a failure whether or not infrastructure is being judged: the
         // task is given its end, and the landing compares it with the base branch's.
-        let log = if conclusion == "failure" {
+        let whole = if conclusion == "failure" {
             job_id.and_then(|id| self.job_log(id))
         } else {
             None
         };
+        // The names come from the whole log; only its end is judged and kept.
+        let names = match (&whole, self.names_of) {
+            (Some(l), Some(read)) => read(l),
+            _ => vec![],
+        };
+        let log = whole.map(end_of_log);
+        let by_mason = conclusion == "cancelled"
+            && url.and_then(run_of).is_some_and(|run| {
+                self.cancelled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&run)
+            });
         JobFailure {
             workflow: workflow.into(),
             job: job.into(),
@@ -514,12 +534,14 @@ impl GitHub {
             // change, whether or not the project asked for its logs to be judged; only the log
             // patterns need `infra_judge`.
             infra: if self.infra.is_some() {
-                crate::ci_infra::judge(conclusion, steps_run, log.as_deref(), &extra)
+                crate::ci_infra::judge(conclusion, steps_run, log.as_deref(), &extra, by_mason)
             } else {
-                crate::ci_infra::judge(conclusion, steps_run, None, &[])
+                crate::ci_infra::judge(conclusion, steps_run, None, &[], by_mason)
             },
             log: log.map(|l| tail_lines(&l, KEEP_LOG_LINES)),
             url: url.filter(|u| !u.is_empty()).map(String::from),
+            names,
+            by_mason,
         }
     }
 }
@@ -564,6 +586,25 @@ fn early_red_summary(runs: &[String], first_job: &str, cancelled: usize) -> Stri
         ));
     }
     s
+}
+
+/// The end of a log (256 KiB at most): where a job says why it failed.
+fn end_of_log(mut body: String) -> String {
+    const KEEP: usize = 256 * 1024;
+    if body.len() > KEEP {
+        let mut at = body.len() - KEEP;
+        while !body.is_char_boundary(at) {
+            at += 1;
+        }
+        body.drain(..at);
+    }
+    body
+}
+
+/// The run id in a run's or job's page address (`.../actions/runs/9`, `.../runs/9/job/123`).
+fn run_of(url: &str) -> Option<u64> {
+    let (_, id) = url.rsplit_once("/runs/")?;
+    id.split(['?', '/', '#']).next()?.parse().ok()
 }
 
 /// Lines of a failed job's log kept in a `JobFailure`.
@@ -1599,7 +1640,7 @@ impl GitHub {
     /// The last `lines` lines of a job's log. GitHub answers with a redirect to a signed
     /// address, which is read without the token. Best effort: `None` if it cannot be read.
     pub fn job_log_tail(&self, job: u64, lines: usize) -> Option<String> {
-        let body = self.job_log(job)?;
+        let body = end_of_log(self.job_log(job)?);
         let tail = tail_lines(&body, lines);
         (!tail.trim().is_empty()).then_some(tail)
     }
@@ -2204,6 +2245,7 @@ impl BuildSystemAdapter for GitHub {
                         infra: Some("skipped".into()),
                         log: None,
                         url: None,
+                        ..Default::default()
                     }),
                     Some(c) => {
                         let steps_run = j["steps"].as_array().into_iter().flatten().any(|st| {
@@ -2217,7 +2259,7 @@ impl BuildSystemAdapter for GitHub {
                             j["id"].as_u64(),
                             j["html_url"].as_str(),
                         );
-                        if jf.infra.is_some() {
+                        if jf.infra.is_some() || jf.by_mason {
                             gave_none.push(jf);
                         } else {
                             real.push(jf);
@@ -2250,6 +2292,7 @@ impl BuildSystemAdapter for GitHub {
                     infra: Some("never ran".into()),
                     log: None,
                     url: None,
+                    ..Default::default()
                 });
             }
             return Ok(FocusVerdict::NotVerified(gave_none));

@@ -510,6 +510,7 @@ mod tests {
             infra: Some("never got a runner".into()),
             log: None,
             url: None,
+            ..Default::default()
         }
     }
 

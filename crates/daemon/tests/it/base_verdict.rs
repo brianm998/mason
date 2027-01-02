@@ -438,6 +438,7 @@ impl Source for Host {
             infra: None,
             log: None,
             url: None,
+            ..Default::default()
         }]
     }
 }
