@@ -39,8 +39,12 @@ fn slot_state_names_a_live_interactive_holder_and_its_command() {
     d.broker.lease_set_origin(holder.id, "/work/app");
     d.broker.lease_open("the next one", &one_compile());
     d.broker.lease_open("and another", &one_compile());
-    let out = statetools::answer(&d, "slot_state", &serde_json::json!({"resource": "jvm-build"}))
-        .unwrap();
+    let out = statetools::answer(
+        &d,
+        "slot_state",
+        &serde_json::json!({"resource": "jvm-build"}),
+    )
+    .unwrap();
     assert!(
         out.contains("\"interactive gradle\" (no task or batch) holds jvm-build=1"),
         "{out}"
@@ -53,15 +57,22 @@ fn slot_state_names_a_live_interactive_holder_and_its_command() {
         .lines()
         .find_map(|l| l.trim().strip_prefix("command: "))
         .expect("the command line");
-    assert!(!command.is_empty() && command.chars().count() <= 200, "{command}");
+    assert!(
+        !command.is_empty() && command.chars().count() <= 200,
+        "{command}"
+    );
     assert!(out.contains("interactive, started by /work/app"), "{out}");
     let (first, second) = (
         out.find("1. \"the next one\"").expect("first waiter"),
         out.find("2. \"and another\"").expect("second waiter"),
     );
     assert!(first < second, "{out}");
-    let other = statetools::answer(&d, "slot_state", &serde_json::json!({"resource": "nothing"}))
-        .unwrap();
+    let other = statetools::answer(
+        &d,
+        "slot_state",
+        &serde_json::json!({"resource": "nothing"}),
+    )
+    .unwrap();
     assert!(!other.contains("gradle"), "{other}");
 }
 
@@ -135,7 +146,9 @@ fn node_state_says_whether_the_relay_answers() {
     };
     let out = ask("relayed");
     assert!(
-        out.contains(&format!("a local relay at 127.0.0.1:{up}; the relay answers")),
+        out.contains(&format!(
+            "a local relay at 127.0.0.1:{up}; the relay answers"
+        )),
         "{out}"
     );
     let out = ask("dead");
