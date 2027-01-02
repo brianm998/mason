@@ -84,3 +84,4 @@
 -p mason-daemon --test it -- landing_entry_check::a_skipped_task_that_passes_joins_the_next_batch_and_its_passes_count
 -p mason-daemon --lib -- entry_check::tests::the_entry_checks_lint_stays_on_this_mac_unless_the_tier_says_remote
 -p mason-daemon --test it -- protocol::demo_usage_has_accounts_in_several_states release_night_runners::a_release_waits_for_macos_runners_and_starts_when_they_free_up
+-p mason-scheduler --test properties -- a_holder_with_no_estimate_is_assumed_to_end_so_short_work_passes
