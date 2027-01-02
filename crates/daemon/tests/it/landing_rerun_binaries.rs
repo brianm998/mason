@@ -107,6 +107,14 @@ fn a_flaky_binary_is_confirmed_by_its_own_rerun_and_the_batch_lands() {
         "true",
         false,
     );
+    // A flake that also fails alone is the one a task is filed for (decision 4786).
+    mason_daemon::runs_alone::note_failed_alone(
+        &w.d.store,
+        "scratch",
+        "cargo-workspace",
+        "beta::flaky",
+        mason_daemon::daemon::now_ms(),
+    );
     let a = w.task("first", &[("b/one.txt", "1")]);
     let b = w.task("second", &[("c/two.txt", "2")]);
     let start = std::time::Instant::now();
