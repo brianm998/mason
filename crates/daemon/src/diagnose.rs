@@ -1612,6 +1612,8 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     };
     let card_args = a.clone();
     let open = open_tasks(d);
+    // A card is handed to triage before the pipeline may take it (decision 4803).
+    let gate = decide_gate();
     let Ok(id) = d.store.add_diagnosis_with_card(
         task,
         &verdict,
@@ -1627,6 +1629,7 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     if action != Action::Apply {
         crate::triage::on_failure_card(d, TaskId(task));
     }
+    drop(gate);
     if action == Action::Apply {
         let _ = d.store.set_diagnosis_status(id, "applied", now);
         match apply_args(d, task, &verdict, &rec_args, true) {
@@ -1848,6 +1851,16 @@ pub fn apply_args_by(
                 let mut act = act.clone();
                 if act["diagnosis"].is_null() {
                     act["diagnosis"] = a["diagnosis"].clone();
+                }
+                // A fix the option waits on is filed as a blocker: a plain proposal cannot be
+                // waited for, and the pipeline files this one by itself (decision 4803).
+                if name == "file_task"
+                    && auto
+                    && all
+                        .iter()
+                        .any(|x| x["action"] == "wait_for" && x["task"].is_null())
+                {
+                    act["blocks_task"] = json!(true);
                 }
                 if name == "wait_for" {
                     if let Some((_, then)) = &held {
@@ -2200,6 +2213,74 @@ pub fn refresh_pending_cards(d: &Arc<Daemon>) {
     }
 }
 
+/// Carry out option `i` of the row's card as it is written. The caller holds [`decide_gate`].
+pub(crate) fn carry_out_option(
+    d: &Arc<Daemon>,
+    row: &DiagnosisRow,
+    i: usize,
+    by: Option<Actor>,
+) -> Result<String, String> {
+    let card: Value = serde_json::from_str(&row.card).map_err(|e| e.to_string())?;
+    let args = card["options"][i]["action"].clone();
+    let verdict = args["action"].as_str().unwrap_or("none").to_string();
+    carry_out(d, row, &verdict, args, by)
+}
+
+/// The owner's choice of another option (0-based) of a card the pipeline applied, within
+/// [`crate::owner_wait::OFFER_MS`]: what the applied one did is taken back where it can be (its
+/// tickets, its wait), and the option acts on the task as it is now (decision 4803).
+pub fn choose(d: &Arc<Daemon>, row: &DiagnosisRow, i: usize) -> Result<String, String> {
+    let _gate = decide_gate();
+    let row = d
+        .store
+        .diagnoses(Some(row.task))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r.id == row.id)
+        .ok_or_else(|| format!("diagnosis #{} is gone", row.id))?;
+    let a: Value = serde_json::from_str(&row.args).unwrap_or_default();
+    if !crate::owner_wait::offered(&row, &a, now_ms()) {
+        return Err(format!(
+            "diagnosis #{} was not applied by the pipeline in the last day",
+            row.id
+        ));
+    }
+    if a["applied"]["option"].as_u64() == Some(i as u64) {
+        return Err("that option is already applied by the pipeline".into());
+    }
+    let (card, _) = row_card(&row).ok_or("the diagnosis has no card")?;
+    if i >= card.options.len() {
+        return Err(format!("there is no option {}", i + 1));
+    }
+    let stored: Value = serde_json::from_str(&row.card).map_err(|e| e.to_string())?;
+    let act = &stored["options"][i]["action"];
+    let keep: Vec<String> = act["actions"]
+        .as_array()
+        .map_or_else(|| vec![act], |l| l.iter().collect())
+        .into_iter()
+        .filter_map(|x| x["title"].as_str().map(String::from))
+        .collect();
+    let tasks = if is_cause(&row) {
+        crate::diagcause::tasks_of(&row)
+    } else {
+        vec![row.task]
+    };
+    let said = a["applied"]["said"].as_str().unwrap_or_default();
+    let mut done = crate::owner_wait::undo(d, &tasks, said, &keep);
+    match carry_out_option(d, &row, i, Some(Actor::Owner)) {
+        Ok(what) => done.push(what),
+        Err(why) if done.is_empty() => return Err(why),
+        Err(why) => return Err(format!("{why} (already done: {})", done.join(", "))),
+    }
+    crate::owner_wait::set_arg(d, row.id, "applied_by", json!("owner"));
+    crate::challenge::note_answer(d, &row, Some(i));
+    d.store
+        .set_diagnosis_status(row.id, "applied", now_ms())
+        .map_err(|e| e.to_string())?;
+    d.poke();
+    Ok(done.join(" | "))
+}
+
 /// Apply a pending diagnosis the owner chose.
 pub fn apply(d: &Arc<Daemon>, row: &DiagnosisRow) -> Result<String, String> {
     let _gate = decide_gate();
@@ -2316,15 +2397,61 @@ fn problem_applied_text(r: &DiagnosisRow) -> Option<String> {
     ))
 }
 
-/// One alert for each diagnosis the daemon applied by itself in the last hour, naming what it did.
+/// What the owner reads of a card the pipeline applied without waiting: the option, and the ones
+/// still offered.
+fn offer_text(r: &DiagnosisRow, a: &Value) -> Option<String> {
+    let (card, _) = row_card(r)?;
+    let taken = a["applied"]["option"].as_u64()? as usize;
+    let others: Vec<String> = card
+        .options
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != taken)
+        .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+        .collect();
+    let (who, how) = match crate::diagproblem::key_of_row(r) {
+        Some(key) => {
+            let project = a["project"].as_str().unwrap_or_default();
+            (
+                format!("{project}: {key}"),
+                format!("`mason project answer {project} {key} <option>`"),
+            )
+        }
+        None => (
+            format!("Task #{}", r.task),
+            format!("`mason task diagnosis {} option {} <option>`", r.task, r.id),
+        ),
+    };
+    Some(format!(
+        "{who}. Diagnosis #{}: applied: {}. Still offered for 24 h with {how}: {}",
+        r.id,
+        a["applied"]["label"].as_str().unwrap_or_default(),
+        others.join(" / ")
+    ))
+}
+
+/// One alert for each diagnosis the daemon applied by itself in the last hour (a day for one the
+/// owner may still change), naming what it did.
 fn applied_alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let now = now_ms();
     d.store
         .diagnoses(None)
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| r.status == "applied" && now.saturating_sub(r.decided_ms) < APPLIED_ALERT_MS)
+        .filter(|r| r.status == "applied")
         .filter_map(|r| {
+            let a: Value = serde_json::from_str(&r.args).unwrap_or_default();
+            if crate::owner_wait::offered(&r, &a, now) {
+                return Some((
+                    format!("diagnosis-applied:{}", r.id),
+                    "environment".to_string(),
+                    offer_text(&r, &a)?,
+                ));
+            }
+            if now.saturating_sub(r.decided_ms) >= APPLIED_ALERT_MS || a["applied_by"] == "pipeline"
+            {
+                return None;
+            }
             let text = match crate::diagproblem::key_of_row(&r) {
                 // A problem card is answered after it is written; its row says by whom.
                 Some(_) => problem_applied_text(&r)?,

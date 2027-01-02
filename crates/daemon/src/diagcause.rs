@@ -2217,6 +2217,8 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u6
     });
     drop(w);
     a["signature"] = json!(signature);
+    // A card is handed to triage before the pipeline may take it (decision 4803).
+    let gate = crate::diagnose::decide_gate();
     let status = if action == crate::diagnose::Action::Apply {
         "applied"
     } else {
@@ -2237,6 +2239,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u6
     if action != crate::diagnose::Action::Apply {
         crate::triage::on_failure_card(d, primary);
     }
+    drop(gate);
     if let Some(safe) = split_safe {
         let row = d
             .store
@@ -2309,7 +2312,7 @@ fn land_now_targets(a: &Value, tasks: &[u64]) -> Vec<u64> {
 }
 
 /// Whether any action of the card's recommended option applies to `task`.
-fn recommended_covers(a: &Value, task: u64) -> bool {
+pub(crate) fn recommended_covers(a: &Value, task: u64) -> bool {
     let (verdict, args) = crate::diagnose::recommended(a);
     actions_of(&verdict, &args)
         .iter()
