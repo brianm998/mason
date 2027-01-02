@@ -102,10 +102,7 @@ impl Cut {
             ]]}}),
         );
         let def = cut_definition(&log);
-        s.push_files(
-            &[(".mason/mason.toml", &def), ("run.sh", CUT_RUN)],
-            "setup",
-        );
+        s.push_files(&[(".mason/mason.toml", &def), ("run.sh", CUT_RUN)], "setup");
         let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
         let t = file_task_as(&d, "Cut off", "Do it.", true, TrustSource::Owner, false);
         Cut {
@@ -183,7 +180,10 @@ fn a_memory_limit_under_an_open_suite_problem_waits_and_retries() {
             &format!("sh run.sh {}", fixed.display()),
         )
         .replace("timeout = \"5s\"", "timeout = \"10m\"\nmemory_limit_mb = 1")
-        .replace("fail_regex = '^KILLED (.+)$'", "fail_regex = '^test (.+) \\.\\.\\. FAILED$'");
+        .replace(
+            "fail_regex = '^KILLED (.+)$'",
+            "fail_regex = '^test (.+) \\.\\.\\. FAILED$'",
+        );
     s.push_files(&[(".mason/mason.toml", &def), ("run.sh", HUNGRY)], "setup");
     let d = s.start_with(|c| c.base_red_poll = Duration::from_millis(200));
     let task = |title: &str| file_task_as(&d, title, "Do it.", true, TrustSource::Owner, false);
@@ -268,8 +268,14 @@ level = "unit"
     assert_eq!(cause(writer), Some(FailCause::Tampered));
     assert_eq!(cause(other), Some(FailCause::LandingService));
     // The automatic retry takes up the one, and leaves the writer to the owner.
-    assert!(mason_daemon::autoretry::pending(&w.d, &task_of(&w.d, other)));
-    assert!(!mason_daemon::autoretry::pending(&w.d, &task_of(&w.d, writer)));
+    assert!(mason_daemon::autoretry::pending(
+        &w.d,
+        &task_of(&w.d, other)
+    ));
+    assert!(!mason_daemon::autoretry::pending(
+        &w.d,
+        &task_of(&w.d, writer)
+    ));
 
     // Alone in its batch, and with no file of its own changed, a task still fails.
     assert!(mason_daemon::landing::tampered_bystanders(
