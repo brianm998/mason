@@ -99,7 +99,7 @@ s2909 mason-daemon --test it trust_review
 s2948 mason-daemon --test it landing_abandon::
 s2948 mason-core - access::
 s3068 mason-daemon --test it trust_review_paths
-s422 mason-scheduler --test properties short_work_runs_while_the_machine_drains_and_long_or_unknown_work_waits nothing_passes_a_waiting_exclusive_request_when_a_holder_has_no_estimate
+s422 mason-scheduler --test properties short_work_runs_while_the_machine_drains_and_long_or_unknown_work_waits a_holder_with_no_estimate_is_assumed_to_end_so_short_work_passes
 s502 mason-scheduler --test properties a_busy_syspolicyd_holds_only_a_further_compile
 s502 mason-daemon --test it limits::a_busy_syspolicyd_holds_further_compiles_but_never_the_first
 s502 mason-daemon --lib policyd::tests
