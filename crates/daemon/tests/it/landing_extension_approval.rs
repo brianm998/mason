@@ -193,7 +193,11 @@ fn a_batch_that_does_not_need_the_suite_lands_while_another_waits() {
     waiting(&w, held);
     let other = w.task("b", &[("b/two.txt", "2")]);
     lands(&w, other);
-    assert!(waits_for_approval(&w, held), "{}", describe_task(&w.d, held));
+    assert!(
+        waits_for_approval(&w, held),
+        "{}",
+        describe_task(&w.d, held)
+    );
     assert!(w.sent_back(held).is_none());
     approve(&w);
     lands(&w, held);
