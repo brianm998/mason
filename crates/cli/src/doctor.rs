@@ -213,6 +213,36 @@ fn check_store_volume(data_dir: &Path, config_dir: &Path, out: &mut Vec<Finding>
     }
 }
 
+/// What Spotlight answered when asked how many of the daemon's own files under `data_dir` it
+/// holds: `mdfind -count`'s output, or `None` when it gave no answer.
+fn spotlight_finding(data_dir: &Path, answer: Option<&str>) -> Finding {
+    let dir = data_dir.display();
+    match answer.and_then(|a| a.trim().parse::<u64>().ok()) {
+        Some(0) => ok(format!("Spotlight does not index the data directory {dir}")),
+        Some(_) => warn(format!(
+            "Spotlight indexes the data directory {dir}, so it reads every worktree and log written there: add the folder under System Settings > Spotlight > Search Privacy"
+        )),
+        None => note(format!(
+            "could not ask Spotlight whether it indexes the data directory {dir}"
+        )),
+    }
+}
+
+/// Ask Spotlight about the data directory (macOS). By the names of files the daemon writes
+/// there: a query that matches every file takes half a minute on a large folder.
+fn check_spotlight(data_dir: &Path, out: &mut Vec<Finding>) {
+    // Before the first start there is nothing to find, which would read as "not indexed".
+    if !cfg!(target_os = "macos") || !data_dir.join("daemon.lock").exists() {
+        return;
+    }
+    let mut cmd = std::process::Command::new("/usr/bin/mdfind");
+    cmd.args(["-count", "-onlyin"])
+        .arg(data_dir)
+        .arg(r#"kMDItemFSName == "daemon.lock" || kMDItemFSName == "daemon.json""#);
+    let answer = mason_platform::net::output_within(&mut cmd, std::time::Duration::from_secs(20));
+    out.push(spotlight_finding(data_dir, answer.as_deref()));
+}
+
 /// Whether step host sockets fit under `data_dir`. A long id's socket has a short fixed name
 /// ([`mason_step_host::host::sock_path`]), so where a short id fits a long one does too.
 fn check_sockets(data_dir: &Path, out: &mut Vec<Finding>) {
@@ -1135,6 +1165,7 @@ pub fn run(data_dir: &Path, config_dir: &Path) -> Vec<Finding> {
     }
     check_sockets(data_dir, &mut out);
     check_store_volume(data_dir, config_dir, &mut out);
+    check_spotlight(data_dir, &mut out);
 
     check_path_command(&mut out);
     check_shell(mason_platform::shell::describe(), &mut out);
@@ -1365,6 +1396,21 @@ mod tests {
         assert!(out[0].text.contains("rustup component add llvm-tools"));
         assert_ne!(out[0].level, super::Level::Ok);
         assert_eq!(out[1].level, super::Level::Ok);
+    }
+
+    #[test]
+    fn doctor_reports_whether_spotlight_indexes_the_data_directory() {
+        let find = |a| super::spotlight_finding(std::path::Path::new("/d/mason"), a);
+        let clear = find(Some("0\n"));
+        assert_eq!(clear.level, super::Level::Ok);
+        assert!(clear.text.contains("does not index"), "{}", clear.text);
+        let indexed = find(Some("2\n"));
+        assert_eq!(indexed.level, super::Level::Warn);
+        assert!(indexed.text.contains("/d/mason"), "{}", indexed.text);
+        assert!(indexed.text.contains("Search Privacy"), "{}", indexed.text);
+        for unanswered in [None, Some("")] {
+            assert_eq!(find(unanswered).level, super::Level::Note);
+        }
     }
 
     #[test]
