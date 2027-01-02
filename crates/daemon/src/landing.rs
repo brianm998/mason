@@ -12596,6 +12596,14 @@ impl Runner {
                                         .load(std::sync::atomic::Ordering::SeqCst)
                                     {
                                         vr.notes.extend(r2.notes.clone());
+                                    } else {
+                                        // The verdict says when it rests on the first run alone.
+                                        vr.notes.extend(
+                                            r2.notes
+                                                .iter()
+                                                .filter(|n| n.contains(EARLIER_RUN))
+                                                .cloned(),
+                                        );
                                     }
                                 }
                                 Rung::Fix => {
@@ -28184,6 +28192,9 @@ fn line_owners<'a>(
 /// How the reason of a red starts when MASON's own cancelling is all there is to it.
 const CANCELLED_BY_MASON: &str = "MASON cancelled the run";
 
+/// What the note of a red judged by an earlier run's failures says.
+const EARLIER_RUN: &str = "the failures are the earlier run's";
+
 /// A CI red that failed for a reason of its own, and what it was of.
 struct EarlierRed {
     batch: u64,
@@ -28241,7 +28252,7 @@ fn without_cancelled(
                 })
                 .collect();
             note = Some(format!(
-                "MASON cancelled that run; the failures are the earlier run's: {}",
+                "MASON cancelled that run; {EARLIER_RUN}: {}",
                 each.join("; ")
             ));
         }
