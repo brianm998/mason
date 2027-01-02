@@ -201,7 +201,15 @@ fn a_suite_run_leaves_listed_tests_out_of_the_parallel_pass_and_runs_them_one_at
     let out = std::process::Command::new("python3")
         .arg("-I")
         .arg(format!("{}/nextest-run.py", scripts()))
-        .args(["--plan", "--run-json", "run.json", "--", "cargo", "test", "--lib"])
+        .args([
+            "--plan",
+            "--run-json",
+            "run.json",
+            "--",
+            "cargo",
+            "test",
+            "--lib",
+        ])
         .env_remove("MASON_SHARD")
         .env_remove("MASON_SHARDS")
         .env_remove("MASON_PREBUILT")

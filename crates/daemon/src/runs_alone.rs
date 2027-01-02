@@ -263,9 +263,12 @@ pub fn weekly_review(d: &Arc<Daemon>, project: ProjectId, name: &str, now: u64) 
     if top.len() < 2 || top[0].2 < 2 {
         return None;
     }
-    let open = d.world().ok()?.tasks.values().any(|t| {
-        t.project == project && !t.state.is_terminal() && t.title == WEEKLY_TITLE
-    });
+    let open = d
+        .world()
+        .ok()?
+        .tasks
+        .values()
+        .any(|t| t.project == project && !t.state.is_terminal() && t.title == WEEKLY_TITLE);
     if open {
         return None;
     }
@@ -293,9 +296,7 @@ pub fn weekly_review(d: &Arc<Daemon>, project: ProjectId, name: &str, now: u64) 
             not_before: None,
         })
         .ok()?;
-    let _ = d
-        .store
-        .edit_meta(&key, move |_| Some(now.to_string()));
+    let _ = d.store.edit_meta(&key, move |_| Some(now.to_string()));
     applied.effects.iter().find_map(|e| match e {
         Effect::TaskCreated { task } => Some(*task),
         _ => None,
