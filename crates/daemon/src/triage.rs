@@ -146,7 +146,8 @@ fn run(d: &Arc<Daemon>, task: TaskId, card: &Card, hash: &str, failure: bool) {
     if let Some(why) = crate::triageguard::question_refusal(card, !failure && !capped) {
         return escalate(d, task, card, &format!("no session was run: {why}"));
     }
-    let rows = d.store.triage_of(task.0).unwrap_or_default();
+    let mut rows = d.store.triage_of(task.0).unwrap_or_default();
+    rows.retain(|r| !crate::errand::is_row(&r.action));
     if rows.len() >= MAX_PER_TASK * 2 {
         return escalate(
             d,
@@ -171,6 +172,14 @@ fn run(d: &Arc<Daemon>, task: TaskId, card: &Card, hash: &str, failure: bool) {
         .unwrap_or("")
         .trim()
         .to_string();
+    // Something to do, not to choose (#5061): the errand session gets the card first.
+    if verdict["verdict"] == "errand"
+        && !failure
+        && !capped
+        && crate::errand::from_triage(d, &session.c, card, hash)
+    {
+        return record(d, task, card, ESCALATED, "", &reasoning, false);
+    }
     if verdict["verdict"] != "answer" {
         let joined = verdict["same_as"]
             .as_u64()
@@ -311,7 +320,9 @@ fn prompt_text(
          the task names) and answer with what you found. Escalate only when the lookup finds \
          nothing, and then say what you searched.\n\
          Do not change any files. Call submit_triage with verdict `answer` (with the answer and the \
-         decisive lines you read as evidence) or `escalate` (with your reasoning for the owner).",
+         decisive lines you read as evidence), `errand` (the owner is asked to run, fetch, check or \
+         look up something mechanical, not to choose) or `escalate` (with your reasoning for the \
+         owner).",
         task = task,
         proj = proj,
         ask = card.ask,
@@ -458,7 +469,9 @@ pub fn view(d: &Daemon, task: u64) -> Value {
     let rows = d.store.triage_of(task).unwrap_or_default();
     json!(rows
         .iter()
-        .filter(|r| r.action == ANSWERED || r.action == ESCALATED)
+        .filter(|r| {
+            r.action == ANSWERED || r.action == ESCALATED || crate::errand::is_outcome(&r.action)
+        })
         .map(|r| json!({
             "id": r.id,
             "action": r.action,

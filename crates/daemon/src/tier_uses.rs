@@ -72,6 +72,11 @@ pub const INTERNAL_USES: &[TierUse] = &[
         Tier::Deep,
     ),
     u(
+        "errand",
+        "does the errand a question would ask of the owner",
+        Tier::Light,
+    ),
+    u(
         "health-severe",
         "health session for a severe finding",
         Tier::Deep,

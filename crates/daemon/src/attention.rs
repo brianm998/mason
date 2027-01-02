@@ -95,6 +95,7 @@ pub fn card_json_for(d: &Daemon, task: TaskId, card: &Card, hash: &str) -> Value
     crate::ownersteps::overlay(d, task, hash, &mut v);
     crate::deferred::overlay(d, task, hash, &mut v);
     crate::questiononce::overlay(d, task, &mut v);
+    crate::errand::overlay(d, task, &card.ask, &mut v);
     v
 }
 
@@ -174,6 +175,8 @@ pub enum Actor {
     Expiry,
     /// A stored project fact answers a question it answered before ([`crate::questiononce`]).
     Fact,
+    /// The errand session did what the question asked of the owner ([`crate::errand`]).
+    Errand,
 }
 
 /// What the next agent is told about an answer the clock gave.
@@ -227,6 +230,31 @@ pub fn answer_from_fact(
 ) -> Result<String, Refusal> {
     let who = format!("project fact #{fact}");
     answer_by(d, task, answer, hash, &who, None, None, Actor::Fact)
+}
+
+/// The name an errand answers under.
+pub const ERRAND: &str = "errand";
+
+/// What the next agent is told about an errand's answer, after the answer.
+pub const ERRAND_NOTE: &str =
+    "(Answered by the pipeline's errand session, not by the owner. The owner has not seen this.)";
+
+/// Whether an errand may give `said` as the answer to `card`: what triage's answer in words is
+/// held to.
+pub fn errand_may_answer(card: &Card, said: &str) -> Result<(), String> {
+    triage_may_answer(card, said, None, None).map_err(|(_, why)| why)
+}
+
+/// An errand's answer to an agent's question. `said` is the session's own words, held to
+/// [`errand_may_answer`]; `ran` is MASON's record of what was run, appended as it is.
+pub fn answer_as_errand(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    said: &str,
+    ran: &str,
+    hash: &str,
+) -> Result<String, Refusal> {
+    answer_by(d, task, said, hash, ERRAND, Some(ran), None, Actor::Errand)
 }
 
 /// Is this option label (after `Choose:`) the waiver? `Waive` alone, or `Waive` followed by a
@@ -577,8 +605,12 @@ fn answer_inner(
             None => format!("Other: {}", answer.trim()),
         },
     };
-    // The answer as it is kept.
-    let stored = with_context(&text, context);
+    // The answer as it is kept. An errand's "context" is MASON's record of what it ran.
+    let stored = match (actor, context) {
+        (Actor::Errand, Some(ran)) if !ran.is_empty() => format!("{text}\n{ran}"),
+        (Actor::Errand, _) => text.clone(),
+        _ => with_context(&text, context),
+    };
     let picked = card
         .pick(answer)
         .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)));
@@ -633,6 +665,10 @@ fn answer_inner(
             "a project fact answers only an agent's question".into(),
         ));
     }
+    // A run's result is MASON's own words; the session's are checked before this.
+    if actor == Actor::Errand && diagnosis.is_some() {
+        return Err((403, "an errand answers only an agent's question".into()));
+    }
     if matches!(actor, Actor::Triage | Actor::Fact) {
         triage_may_answer(&card, &text, diagnosis.as_ref(), picked)?;
     }
@@ -674,6 +710,7 @@ fn answer_inner(
         Actor::Triage => format!("{stored}\n{TRIAGE_NOTE}"),
         Actor::Expiry => format!("{stored}\n{EXPIRY_NOTE}"),
         Actor::Fact => format!("{stored}\n{FACT_NOTE}"),
+        Actor::Errand => format!("{stored}\n{ERRAND_NOTE}"),
     };
     // What the resumed agent is told of MASON's own options (task 4638).
     let mut stored = stored;
@@ -692,6 +729,7 @@ fn answer_inner(
         Actor::Triage => remember_by(d, task, ask, &stored, "Triage"),
         Actor::Expiry => remember_by(d, task, ask, &stored, "The clock"),
         Actor::Fact => remember_by(d, task, ask, &stored, "A project fact"),
+        Actor::Errand => remember_by(d, task, ask, &stored, "The pipeline"),
     };
     let intervened = |d: &Daemon| {
         // Triage's answers are counted by its own rows, not as the owner's interventions.

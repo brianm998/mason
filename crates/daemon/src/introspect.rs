@@ -2163,6 +2163,7 @@ fn triage_counts(rows: &[&TriageRow]) -> Value {
     let suggestions: Vec<_> = rows
         .iter()
         .filter(|t| t.action != crate::triage::ANSWERED && t.action != crate::triage::ESCALATED)
+        .filter(|t| !crate::errand::is_row(&t.action))
         .collect();
     json!({
         "suggested": suggestions.len(),
