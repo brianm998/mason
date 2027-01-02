@@ -1745,6 +1745,18 @@ const STEPS: &[&str] = &[
          who TEXT NOT NULL, at_ms INTEGER NOT NULL);
      CREATE TABLE question_joins(task INTEGER PRIMARY KEY, hash TEXT NOT NULL,
          primary_task INTEGER NOT NULL, primary_hash TEXT NOT NULL, at_ms INTEGER NOT NULL);",
+    // (#5055) Which landed change each fix task repairs. `cause_id` is a batch or task number,
+    // or a commit. Additive.
+    "CREATE TABLE fix_causes(
+        fix_task   INTEGER NOT NULL,
+        project    TEXT NOT NULL,
+        cause_kind TEXT NOT NULL CHECK (cause_kind IN ('batch','task','commit')),
+        cause_id   TEXT NOT NULL,
+        how        TEXT NOT NULL CHECK (how IN ('revert','blame','bisect','first_bad','diagnosis')),
+        at_ms      INTEGER NOT NULL,
+        PRIMARY KEY (fix_task, cause_kind, cause_id, how)
+     );
+     CREATE INDEX fix_causes_by_cause ON fix_causes(cause_kind, cause_id);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

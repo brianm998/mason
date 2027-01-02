@@ -11,6 +11,7 @@
 
 mod codec;
 pub mod devices;
+pub mod fix_causes;
 pub mod health_log;
 pub mod introspect;
 pub mod migrations;
@@ -42,6 +43,7 @@ pub use codec::{
     decode as decode_event, encode as encode_event, kinds as event_kinds, state_name, CodecError,
 };
 pub use devices::{DeviceRow, PushTarget};
+pub use fix_causes::FixCauseRow;
 pub use introspect::{FindingRow, FullTestRow, ScheduleRow, StepHistoryRow, TriageRow};
 pub use nodes::NodeRow;
 pub use notify::{AnnouncementRow, DeliveryRow};

@@ -2654,6 +2654,12 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value, owner: bool) -> Result<S
         crate::proposals::file(d, &f)
     }
     .map_err(|why| format!("the ticket was refused: {why}"))?;
+    let said = format!(
+        "{}\n{}",
+        s_of(a, "title").unwrap_or_default(),
+        s_of(a, "body").unwrap_or_default()
+    );
+    crate::fix_cause::diagnosed(d, diag, task, filed.task.0, &said);
     for blocker in a["after"]
         .as_array()
         .into_iter()
