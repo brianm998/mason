@@ -91,3 +91,18 @@ fn an_update_whose_build_cannot_read_the_live_config_is_refused() {
         "nothing was switched: {v:#}"
     );
 }
+
+/// `[health]` in the live file made every new build's self-test fail (2027-01-01).
+#[test]
+fn the_documented_tables_of_daemon_toml_can_be_read() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    std::fs::write(
+        s.config_dir.join("daemon.toml"),
+        "[health]\nowner_wait_window_h = 1\n\n[diagnose]\nproblems_per_day = 2\n\n\
+         [coverage]\nrefresh_stale = 5\n\n[exitcov]\nrunner_hours_a_day = 2\n",
+    )
+    .unwrap();
+    assert_eq!(mason_daemon::config_check::check(&s.config_dir), Ok(()));
+    let health = mason_daemon::config::load_health(&s.config_dir).unwrap();
+    assert_eq!(health.unwrap().owner_wait_window_h, 1);
+}
