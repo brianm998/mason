@@ -169,7 +169,15 @@ struct Stuck {
 impl Stuck {
     /// One task per name, in that order; the one named `bad` makes `alpha` red.
     fn new(names: &[&str]) -> Stuck {
+        // Every run over only some of the members hangs.
+        let some = format!("[ $n -gt 0 ] && [ $n -lt {} ]", names.len());
+        Stuck::hanging(names, &some, DEFINITION)
+    }
+
+    /// [`Stuck::new`], hanging the runs the shell test `hang` picks.
+    fn hanging(names: &[&str], hang: &str, definition: &str) -> Stuck {
         let dir = tempfile::tempdir().unwrap().keep();
+        let hang = hang.replace("{dir}", &dir.display().to_string());
         let files: Vec<String> = names
             .iter()
             .map(|n| match *n {
@@ -180,7 +188,7 @@ impl Stuck {
         let alpha = format!(
             "n=0\n\
              for f in {all}; do if [ -e $f ]; then n=$((n+1)); fi; done\n\
-             if [ $n -gt 0 ] && [ $n -lt {total} ]; then\n\
+             if {hang}; then\n\
              while [ ! -e '{d}/release' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\n\
              fi\n\
              if [ -e '{d}/broken' ]; then echo 'BUILD FAILED'; exit 1; fi\n\
@@ -189,7 +197,6 @@ impl Stuck {
              if [ -e x/bad.red ]; then echo 'not ok 1 - alpha'; exit 1; fi\n\
              echo 'ok 1 - alpha'\n",
             all = files.join(" "),
-            total = files.len(),
             d = dir.display(),
             owner = std::process::id()
         );
@@ -199,7 +206,7 @@ impl Stuck {
         let w = world(
             &toml,
             &[
-                (".mason/mason.toml", DEFINITION),
+                (".mason/mason.toml", definition),
                 ("alpha.sh", &alpha),
                 ("beta.sh", "echo '1..1'\necho 'ok 1 - beta'\n"),
             ],
@@ -315,6 +322,87 @@ fn the_cause_cap_divides_the_suspects_and_sends_nobody_back() {
     h.touch("release");
     settled(&h.w, h.bad, &h.good());
     assert!(h.w.on_main("x/one.txt"));
+}
+
+/// Printed by a red run, so the search tries `bad` alone first, then the base alone.
+const NAMES_BAD: &str = "[ -e x/bad.red ] && echo 'x/bad.red broke';";
+
+/// The verdicts the split search has kept so far.
+fn split_verdicts(w: &W) -> u64 {
+    let db = rusqlite::Connection::open(w.d.cfg.store_path()).unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM batch_runs WHERE filter LIKE 'split%'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap() as u64
+}
+
+#[test]
+fn the_cause_cap_sends_back_the_member_its_runs_already_prove() {
+    // `alpha` can run its failing test alone, so the search probes both halves and the base at
+    // once. Only the innocent task's probe is held: the batch was red twice, `bad` alone is red
+    // and the base alone green when the cap is reached.
+    let by_name = DEFINITION.replace(
+        "command = \"sh alpha.sh\"",
+        "command = \"sh alpha.sh\"\nrerun = \"sh alpha.sh {tests}\"",
+    );
+    let h = Stuck::hanging(
+        &["one", "bad"],
+        "[ -e x/one.txt ] && [ ! -e x/bad.red ]",
+        &by_name,
+    );
+    wait_for_reporting(
+        "the runs of the bad task and of the base to be kept",
+        240,
+        || split_verdicts(&h.w) >= 2,
+        || report(&h.w, &h.ids),
+    );
+    h.w.d
+        .landing()
+        .advance_cause_clock(Duration::from_secs(3600));
+    // The search ends once the held probe does, past the cap.
+    h.touch("release");
+    wait_for_reporting(
+        "the proven task to go back and the other to land",
+        240,
+        || h.w.sent_back(h.bad).is_some() && h.w.landed(h.good()[0]),
+        || report(&h.w, &h.ids),
+    );
+    let why = h.w.sent_back(h.bad).unwrap();
+    assert!(
+        why.contains("already prove"),
+        "{why}\n{}",
+        report(&h.w, &h.ids)
+    );
+    assert!(h.w.sent_back(h.good()[0]).is_none());
+    let row = h.first();
+    assert!(!row.note.contains("nobody is sent back"), "{}", row.note);
+    assert!(!h.w.on_main("x/bad.red"));
+}
+
+#[test]
+fn the_cause_cap_blames_nobody_while_the_base_is_unread() {
+    // `bad` alone is red, but the base alone, asked after it, never answers.
+    let seen = "[ -e x/bad.red ] && [ ! -e x/one.txt ] && : > '{dir}/seen';";
+    let base = "[ ! -e x/bad.red ] && [ ! -e x/one.txt ] && [ -e '{dir}/seen' ]";
+    let hang = format!("{{ {NAMES_BAD} {seen} {base}; }}");
+    let h = Stuck::hanging(&["bad", "one"], &hang, DEFINITION);
+    wait_for_reporting(
+        "the run of the bad task to be kept",
+        240,
+        || split_verdicts(&h.w) >= 1,
+        || report(&h.w, &h.ids),
+    );
+    h.cap();
+    let row = h.first();
+    assert!(
+        row.note.contains("nobody is sent back"),
+        "{}",
+        report(&h.w, &h.ids)
+    );
+    assert!(h.ids.iter().all(|t| h.w.sent_back(*t).is_none()));
+    h.touch("release");
 }
 
 #[test]

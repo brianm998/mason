@@ -18,7 +18,8 @@
 //! such method in that class. A test the base has gives no answer: nothing here can tell where a
 //! Swift or Kotlin body ends well enough to say who edited it.
 
-use std::collections::BTreeMap;
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What one member's diff against the batch base changes in Rust files.
 #[derive(Clone, Debug, Default)]
@@ -491,10 +492,8 @@ pub(crate) fn attribute_foreign(
     any.then_some(out)
 }
 
-/// The failing tests a CI job's log names: the lines [`crate::rerun::failing_names`] reads and
-/// Gradle's `Class > name FAILED`, after the runner's time stamp and `##[error]` mark. A name
-/// the log also shows passing was run again and is left out.
-pub(crate) fn ci_names(log: &str) -> Vec<String> {
+/// A CI log without the runner's time stamps and `##[error]` marks.
+fn unmarked(log: &str) -> String {
     let mut text = String::new();
     for line in log.lines() {
         let line = line.trim_start_matches('\u{feff}');
@@ -509,6 +508,129 @@ pub(crate) fn ci_names(log: &str) -> Vec<String> {
         text.push_str(line.strip_prefix("##[error]").unwrap_or(line));
         text.push('\n');
     }
+    text
+}
+
+/// A source line a failure's text points at: the file as it is printed (a whole path or only a
+/// name) and the line number.
+pub(crate) type Place = (String, u32);
+
+/// The places the failures of `text` point at: the `file:line` of a panic or compiler error
+/// line, and of the indented lines under a `... FAILED` line (Gradle's trace). Warnings and
+/// the rest of a log name files too and are not read.
+pub(crate) fn failure_places(text: &str) -> BTreeSet<Place> {
+    let Ok(place) = Regex::new(
+        r"([\w./\\-]+\.(?:rs|kts|kt|java|scala|swift|py|tsx|ts|jsx|js|go|cpp|cc|c|hpp|h|mm|m)):(\d+)",
+    ) else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    let mut under_failed = false;
+    for line in unmarked(text).lines() {
+        let indented = line.starts_with([' ', '\t']);
+        under_failed = line.trim_end().ends_with(" FAILED") || (under_failed && indented);
+        let error = line.contains("panicked at ")
+            || line.contains(": error:")
+            || line.trim_start().starts_with("e: ");
+        if !(error || under_failed) {
+            continue;
+        }
+        for c in place.captures_iter(line) {
+            if let Ok(n) = c[2].parse() {
+                out.insert((c[1].replace('\\', "/"), n));
+            }
+        }
+    }
+    out
+}
+
+/// The one member a red's places point at.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Pointed {
+    pub id: u64,
+    /// What points at it, for the batch's note and the member's feedback.
+    pub why: String,
+}
+
+/// The one member whose diff added or changed a line the failure points at (`line_owner`), else,
+/// where no line says, the only member that touches any file it names. `None` when two members
+/// are pointed at. This only picks whom to test first: it proves nothing.
+///
+/// `tree` lists the files of the tree that failed, `members` the files each member touches.
+pub(crate) fn suspect_by_place(
+    places: &BTreeSet<Place>,
+    tree: &[String],
+    members: &[(u64, BTreeSet<String>)],
+    line_owner: &dyn Fn(&str, u32) -> Option<u64>,
+) -> Option<Pointed> {
+    let ends = |long: &str, short: &str| {
+        long.strip_suffix(short)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
+    };
+    let mut by_line: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let mut by_file: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+    for (named, line) in places {
+        let named = named.trim_start_matches("./").trim_start_matches('/');
+        if named.is_empty() {
+            continue;
+        }
+        let files: Vec<&String> = tree
+            .iter()
+            .filter(|f| ends(f, named) || ends(named, f))
+            .collect();
+        for file in &files {
+            let touch: Vec<u64> = members
+                .iter()
+                .filter(|(_, changed)| changed.contains(*file))
+                .map(|(id, _)| *id)
+                .collect();
+            if touch.is_empty() {
+                continue;
+            }
+            if let Some(id) = line_owner(file, *line) {
+                by_line
+                    .entry(id)
+                    .or_default()
+                    .insert(format!("{file}:{line}"));
+            }
+            // A name that fits several files says nothing about which one is meant.
+            if files.len() == 1 {
+                for id in touch {
+                    by_file.entry(id).or_default().insert(file.as_str());
+                }
+            }
+        }
+    }
+    let join = |v: Vec<&str>| v.join(", ");
+    if !by_line.is_empty() {
+        let [(id, at)] = by_line.iter().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        return Some(Pointed {
+            id: *id,
+            why: format!(
+                "the failure points at {}, which its diff added or changed",
+                join(at.iter().map(String::as_str).collect())
+            ),
+        });
+    }
+    let [(id, files)] = by_file.iter().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    Some(Pointed {
+        id: *id,
+        why: format!(
+            "the failure names {}, which only its diff touches",
+            join(files.iter().copied().collect())
+        ),
+    })
+}
+
+/// The failing tests a CI job's log names: the lines [`crate::rerun::failing_names`] reads and
+/// Gradle's `Class > name FAILED`, after the runner's time stamp and `##[error]` mark. A name
+/// the log also shows passing was run again and is left out.
+pub(crate) fn ci_names(log: &str) -> Vec<String> {
+    let text = unmarked(log);
     let mut names: std::collections::BTreeSet<String> =
         crate::rerun::failing_names(&text).into_iter().collect();
     let suite =
@@ -643,6 +765,60 @@ mod tests {
         );
         let again = "test a::flaky ... FAILED\ntest a::flaky ... ok\n";
         assert!(ci_names(again).is_empty());
+    }
+
+    /// A Gradle red as GitHub serves it (keylapse, 2027-01-01), a warning beside it.
+    const GRADLE: &str =
+        "2027-01-01T20:36:00.1Z w: file:///D:/a/k/render/Proxy.kt:164:63 'val id' is deprecated.\n\
+        2027-01-01T20:36:57.0Z PrivateFilesTest > macOpens() FAILED\n\
+        2027-01-01T20:36:57.1Z     java.nio.file.InvalidPathException at PlatformTest.kt:329\n\
+        2027-01-01T20:36:57.2Z \n\
+        2027-01-01T20:36:57.3Z PrivateFilesTest > a private temp file(Path) FAILED\n\
+        2027-01-01T20:36:57.4Z     java.nio.file.InvalidPathException at PlatformTest.kt:329\n\
+        2027-01-01T20:37:15.0Z 50 tests completed, 2 failed in Other.kt:1\n";
+
+    #[test]
+    fn a_failure_points_at_its_trace_lines_and_not_at_a_warning() {
+        assert_eq!(
+            failure_places(GRADLE),
+            BTreeSet::from([("PlatformTest.kt".to_string(), 329)])
+        );
+        assert_eq!(
+            failure_places("thread 'a' panicked at crates/x/src/a.rs:12:5:\n"),
+            BTreeSet::from([("crates/x/src/a.rs".to_string(), 12)])
+        );
+        assert_eq!(
+            failure_places("e: file:///D:/a/k/k/src/B.kt:7:1 unresolved\n"),
+            BTreeSet::from([("/a/k/k/src/B.kt".to_string(), 7)])
+        );
+    }
+
+    #[test]
+    fn a_place_points_at_one_member_by_its_line_then_by_its_file() {
+        const FILE: &str = "process/src/test/kotlin/PlatformTest.kt";
+        let tree = vec![FILE.to_string(), "app/Other.kt".to_string()];
+        let touching = |ids: &[u64]| -> Vec<(u64, BTreeSet<String>)> {
+            ids.iter()
+                .map(|id| (*id, BTreeSet::from([FILE.to_string()])))
+                .collect()
+        };
+        let places = failure_places(GRADLE);
+        let ask = |members: &[(u64, BTreeSet<String>)], owner: Option<u64>| {
+            suspect_by_place(&places, &tree, members, &|_, _| owner).map(|p| (p.id, p.why))
+        };
+        // The line is one member's, though two touch the file.
+        let (id, why) = ask(&touching(&[4951, 5006]), Some(4951)).expect("the line says");
+        assert_eq!(id, 4951);
+        assert!(why.contains(&format!("{FILE}:329")), "{why}");
+        // No member's line: the only member that touches the file, and with two, nobody.
+        assert_eq!(ask(&touching(&[4951]), None).map(|p| p.0), Some(4951));
+        assert_eq!(ask(&touching(&[4951, 5006]), None), None);
+        assert_eq!(ask(&touching(&[]), Some(1)), None);
+        // A bare name that two files have: only a line says.
+        let two = vec![FILE.to_string(), "app/PlatformTest.kt".to_string()];
+        let one = touching(&[4951]);
+        assert!(suspect_by_place(&places, &two, &one, &|_, _| None).is_none());
+        assert!(suspect_by_place(&places, &two, &one, &|_, _| Some(4951)).is_some());
     }
 
     fn diff(file: &str, added: &[&str]) -> BTreeMap<String, Vec<String>> {

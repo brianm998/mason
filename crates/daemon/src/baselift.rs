@@ -162,7 +162,24 @@ const DROPPED: &str = "github-only-base-reds.dropped";
 /// next red that needs one runs the base again. A green cannot have come from a node. With no
 /// such suite loaded nothing is marked done, so a later start looks again.
 pub fn drop_github_only_reds(d: &Daemon) {
-    let marker = d.cfg.data_dir.join(DROPPED);
+    drop_reds_once(d, DROPPED, "github_only", |s| s.github_only);
+}
+
+/// The file that says the one-time drop of [`drop_extension_parser_reds`] has been done.
+const DROPPED_PARSER: &str = "extension-parser-base-reds.dropped";
+
+/// Once, at start: the same for the suites read by an extension parser. Their base runs were
+/// judged without it, so a green base was kept as one that ran no test or failed.
+pub fn drop_extension_parser_reds(d: &Daemon) {
+    drop_reds_once(d, DROPPED_PARSER, "extension parser", |s| {
+        s.plugin_parser.is_some()
+    });
+}
+
+/// Forget the base profiles that are not green of every loaded suite `pick` takes, once for
+/// each `marker`.
+fn drop_reds_once(d: &Daemon, marker: &str, what: &str, pick: fn(&mason_testing::Suite) -> bool) {
+    let marker = d.cfg.data_dir.join(marker);
     if marker.exists() {
         return;
     }
@@ -174,7 +191,7 @@ pub fn drop_github_only_reds(d: &Daemon) {
                 .testing
                 .suites
                 .iter()
-                .filter(|s| s.github_only)
+                .filter(|s| pick(s))
                 .map(|s| s.name.clone())
                 .collect::<Vec<_>>()
         })
@@ -185,7 +202,7 @@ pub fn drop_github_only_reds(d: &Daemon) {
     for suite in &suites {
         match d.store.drop_red_baseline_profiles(suite) {
             Ok(n) if n > 0 => {
-                tracing::info!(%suite, rows = n, "dropped the base reds of a github_only suite")
+                tracing::info!(%suite, rows = n, "dropped the base reds of a suite ({what})")
             }
             Ok(_) => {}
             Err(e) => {
