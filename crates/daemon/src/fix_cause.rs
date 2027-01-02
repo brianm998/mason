@@ -70,7 +70,7 @@ pub(crate) fn of_commit(d: &Daemon, pid: ProjectId, fix: u64, commit: &str, how:
     let Ok(full) = git::rev_parse(&p.path, &format!("{commit}^{{commit}}")) else {
         return;
     };
-    if let Some((batch, _)) = crate::landing::landing_at(d, &p, full.trim()) {
+    if let Some((batch, _)) = crate::landing::landing_at(d, p, full.trim()) {
         of_batch(d, pid, fix, batch, how);
     }
 }
