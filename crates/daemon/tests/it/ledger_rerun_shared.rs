@@ -39,11 +39,31 @@ fn ledger_reruns_on_one_tip_share_one_run() {
         g.join_or_lead(2, "mason", 30),
         "another daemon leads its own"
     );
-    assert_eq!(g.close(1, "mason"), vec![10, 11, 12]);
+    assert_eq!(g.close(1, "mason", 10), vec![10, 11, 12]);
     // Once its lease is held the group is closed: the next arrival starts another.
     assert!(g.join_or_lead(1, "mason", 13));
-    assert_eq!(g.close(1, "mason"), vec![13]);
-    assert!(g.close(1, "mason").is_empty());
+    assert_eq!(g.close(1, "mason", 13), vec![13]);
+    assert!(g.close(1, "mason", 13).is_empty());
+}
+
+/// #5076's re-run was started twice, and the second start deleted the checkout of the first: the
+/// re-run before it had closed its group on ending, so the daemon forgot that it was running.
+#[test]
+fn a_rerun_that_ends_leaves_the_group_of_the_next_one_open() {
+    let g = RerunGroups::new();
+    assert!(g.join_or_lead(1, "mason", 5075));
+    assert_eq!(g.close(1, "mason", 5075), vec![5075]);
+    // While 5075 runs, 5076 waits for the lease with a group of its own.
+    assert!(g.join_or_lead(1, "mason", 5076));
+    assert!(
+        g.close(1, "mason", 5075).is_empty(),
+        "the ended re-run has no late joiner"
+    );
+    assert!(
+        !g.join_or_lead(1, "mason", 5077),
+        "5076 still leads the open group"
+    );
+    assert_eq!(g.close(1, "mason", 5076), vec![5076, 5077]);
 }
 
 #[test]
