@@ -1425,7 +1425,9 @@ pub fn follow(
         }
         (Step::Classify, Some(r)) => {
             record_jobs(d, pid, host, f.run_id, &r.sha);
-            match classify_and_file(d, pid, ci, name, host, &f, r, &branch) {
+            // Whether the reds are still those of develop's head, as far as can be told.
+            let current = repo.fetch().is_ok() && repo.tip().is_ok_and(|t| t == r.sha);
+            match classify_and_file(d, pid, ci, name, host, &f, r, &branch, current) {
                 Ok((say, verdict, red)) => {
                     // Before the row ends, so a finished red is never seen without its jobs.
                     record_red(d, pid, name, &r.sha, &red);
@@ -1609,6 +1611,9 @@ fn body_of(name: &str, workflow: &str, g: &Group, run: &WorkflowRun, base: &str)
     )
 }
 
+/// Said by a task filed for a run whose commit is no longer develop's head.
+const MOVED_ON: &str = "Develop has moved past the run's commit. Check that the failure is still there on the current head before fixing it.";
+
 /// The rerun finished: judge each failed job, then file by group.
 #[allow(clippy::too_many_arguments)]
 fn classify_and_file(
@@ -1620,6 +1625,7 @@ fn classify_and_file(
     f: &Follow,
     run: &WorkflowRun,
     base: &str,
+    current: bool,
 ) -> Result<(String, &'static str, Vec<full::RedJob>), String> {
     let jobs = host.jobs(f.run_id)?;
     let second: Vec<Second> = f
@@ -1681,7 +1687,7 @@ fn classify_and_file(
         .collect();
     // A test that passes alone is nobody's red (#4448).
     let alone = crate::suites::red_alone::sift_logs(d, pid, &run.sha, &logs);
-    let mut parts = file_groups(d, pid, ci, name, run, &jobs, &grouped, &logs, base);
+    let mut parts = file_groups(d, pid, ci, name, run, &jobs, &grouped, &logs, base, current);
     if !alone.note.is_empty() {
         parts.push(alone.note.clone());
     }
@@ -1773,7 +1779,9 @@ struct Filing {
 /// File the tasks of a run and say what happened, one part per line of the schedule's status:
 /// reds by cause (largest first, the causes over the cap in one last task), then flaky job
 /// groups while the cap allows. What an open task already names is not filed again. The reds,
-/// which all failed twice, enter the known-red ledger with their task.
+/// which all failed twice, enter the known-red ledger with their task when the run's commit is
+/// `current` (develop's head). Landing excuses a test in the ledger, and one red on an older
+/// commit may be fixed by now: those are filed only, and their tasks say to check the head.
 #[allow(clippy::too_many_arguments)]
 fn file_groups(
     d: &Arc<Daemon>,
@@ -1785,10 +1793,14 @@ fn file_groups(
     grouped: &rules::Grouped,
     logs: &[JobLog],
     base: &str,
+    current: bool,
 ) -> Vec<String> {
     let workflow = run.workflow.as_str();
     let project = project_name(d, pid);
-    let range = range_note(d, pid, name, &run.sha);
+    let mut range = range_note(d, pid, name, &run.sha);
+    if !current {
+        range = format!("{MOVED_ON}\n\n{range}");
+    }
     let cause_run = crate::full_causes::Run {
         workflow,
         url: &run.url,
@@ -1805,7 +1817,9 @@ fn file_groups(
         .map(|r| r.commit)
         .unwrap_or_default();
     let ledger = |u: &Unit, n: &str, t: u64| {
-        crate::full_causes::enter(d, pid, &project, u, n, t, &run.sha);
+        if current {
+            crate::full_causes::enter(d, pid, &project, u, n, t, &run.sha);
+        }
     };
 
     let mut covered = vec![];

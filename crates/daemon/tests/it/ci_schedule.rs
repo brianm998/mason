@@ -1122,6 +1122,7 @@ fn a_red_run_on_a_commit_develop_has_left_is_rerun_once_at_that_commit() {
     );
     let said = follow_moved(&d, pid, &f, &mut r);
     assert_eq!(f.calls().iter().filter(|c| *c == "rerun 7").count(), 1);
+    assert!(!said.contains("not rerun"), "{said}");
     // One task for each red group.
     assert_eq!(tasks(&d).len(), 2, "{said}");
     let rows = d.store.full_tests("scratch", "nightly").unwrap();
@@ -1216,6 +1217,11 @@ fn a_job_red_twice_on_an_old_commit_is_red_and_files_its_fix() {
     assert_eq!(ts.len(), 1);
     assert!(ts[0].title.contains("red twice"), "{}", ts[0].title);
     assert!(ts[0].body.contains("Commit: tipsha"), "{}", ts[0].body);
+    assert!(
+        ts[0].body.contains("still there on the current head"),
+        "{}",
+        ts[0].body
+    );
 }
 
 #[test]
