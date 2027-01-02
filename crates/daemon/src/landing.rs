@@ -12082,13 +12082,7 @@ impl Runner {
                                             continue;
                                         };
                                         let blamed: Vec<u64> = authors.keys().copied().collect();
-                                        self.park(
-                                            &mut parked,
-                                            &mut active,
-                                            &blamed,
-                                            batch_id,
-                                            &vr,
-                                        );
+                                        self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                                         let n = parked.len();
                                         for p in &mut parked[n - blamed.len()..] {
                                             let lines = authors[&p.task].join("\n");
