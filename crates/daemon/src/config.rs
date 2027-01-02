@@ -1824,7 +1824,7 @@ pub struct HealthCfg {
     /// Minutes between checks; 0 turns the loop off (`mason health` still works).
     pub interval_m: u64,
     pub limits: mason_core::health::Limits,
-    /// A health session waiting for the owner this long is ended as timed out (s1175).
+    /// Accepted and ignored: a health session no longer waits for the owner (decision 4806).
     pub needs_owner_ttl_m: u64,
     /// Proposals a health session may file per week for MASON's own project; they do not
     /// count against `[self] per_week` (s1175).

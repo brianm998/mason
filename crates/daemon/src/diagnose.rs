@@ -1964,9 +1964,16 @@ pub fn is_cause(r: &DiagnosisRow) -> bool {
 /// The newest pending diagnosis among a task's `rows` that speaks of the failure it is in now.
 /// A cause's card is served by [`crate::diagcause::open_card_of`], to every task it lists.
 pub fn pending_in<'a>(rows: &'a [DiagnosisRow], t: &Task) -> Option<&'a DiagnosisRow> {
-    rows.iter()
-        .rev()
-        .find(|r| r.status == "pending" && !is_cause(r) && still_needs_you(Some(t), r.at_ms))
+    rows.iter().rev().find(|r| {
+        r.status == "pending"
+            && !is_cause(r)
+            && (still_needs_you(Some(t), r.at_ms) || (is_health(r) && t.state == State::Proposed))
+    })
+}
+
+/// Whether a row is a health session's card (decision 4806), which hangs on a proposed task.
+pub fn is_health(r: &DiagnosisRow) -> bool {
+    r.verdict == crate::health::KIND
 }
 
 /// The pending card a task holds: its own diagnosis', or the cause card that lists it.
@@ -2060,6 +2067,9 @@ pub fn answer_card(
         Some(r) => r,
         None => row,
     };
+    if is_health(row) {
+        return answer_health(d, row, picked, words, context);
+    }
     let (verdict, args, status) = match picked {
         Some(i) => {
             let card: Value = serde_json::from_str(&row.card).map_err(|e| e.to_string())?;
@@ -2110,6 +2120,44 @@ pub fn answer_card(
     crate::challenge::note_answer(d, row, picked);
     d.store
         .set_diagnosis_status(row.id, status, now_ms())
+        .map_err(|e| e.to_string())?;
+    d.poke();
+    Ok(())
+}
+
+/// An answer to a health card is a decision on record: nothing runs, and the task that carried
+/// the card is canceled.
+fn answer_health(
+    d: &Arc<Daemon>,
+    row: &DiagnosisRow,
+    picked: Option<usize>,
+    words: &str,
+    context: Option<&str>,
+) -> Result<(), String> {
+    let label = picked.and_then(|i| {
+        let card: Value = serde_json::from_str(&row.card).ok()?;
+        card["options"][i]["label"].as_str().map(String::from)
+    });
+    let said = crate::attention::with_context(label.as_deref().unwrap_or(words), context);
+    d.emit(EventKind::Canceled {
+        task: TaskId(row.task),
+        delete_branch: false,
+    })
+    .map_err(|e| e.to_string())?;
+    let session = serde_json::from_str::<Value>(&row.args)
+        .ok()
+        .and_then(|a| a["session"].as_u64());
+    let _ = d.store.add_health("answered", "", session, &said, now_ms());
+    d.store
+        .set_diagnosis_status(
+            row.id,
+            if picked.is_some() {
+                "applied"
+            } else {
+                "answered"
+            },
+            now_ms(),
+        )
         .map_err(|e| e.to_string())?;
     d.poke();
     Ok(())

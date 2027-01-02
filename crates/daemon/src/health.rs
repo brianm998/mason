@@ -13,13 +13,15 @@
 //! one at a time; never while the provider account is held for usage. It ends with
 //! `submit_health`: `false_alarm`, `acted` (only [`HEALTH_ACTIONS`](mason_adapter_api::contract::HEALTH_ACTIONS),
 //! each logged as an intervention), `proposed` (one proposal per solution through
-//! `proposals::file`), `needs_owner` (the session stays open, with a banner) or `direct_fix`.
+//! `proposals::file`), `needs_owner` or `direct_fix`. A session never waits for the owner
+//! (decision 4806): a decision is filed as an ordinary card on a proposed task ([`file_card`])
+//! and the session ends.
 //!
 //! **The direct fix** is for one case: nothing can land for MASON's own project. The daemon
 //! decides that itself (`mason_core::health::cannot_land`). The session then gets a writable
 //! worktree on `claude/health-<id>`; a change to a protected path waits for the owner as
 //! always, and the daemon pushes nothing and lands nothing by a side road: the finished branch
-//! is handed to the owner with `needs_owner`.
+//! is handed to the owner with such a card.
 
 use crate::attention::What;
 use crate::contract_token::ServeSession;
@@ -122,6 +124,20 @@ fn batch_moving(quiet: Option<u64>) -> bool {
 }
 
 // ---- facts -----------------------------------------------------------------------------------
+
+/// Whether every holder in `ids` is alive and has held for less than its measured time. False
+/// for no holders, and for one whose process or measured time MASON does not know.
+fn live_in_time(slots: &[crate::sched::SlotHolding], ids: &[u64]) -> bool {
+    !ids.is_empty()
+        && ids.iter().all(|id| {
+            slots.iter().any(|h| {
+                h.id == *id
+                    && h.expected_ms.is_some_and(|e| h.held_ms < e)
+                    && (h.daemon_held
+                        || (h.pid != 0 && mason_step_host::registry::pid_alive(h.pid)))
+            })
+        })
+}
 
 /// One timed file create in the data directory, in milliseconds: a disk that stalls shows here.
 fn disk_probe_ms(d: &Daemon) -> u64 {
@@ -377,6 +393,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let waits = d.broker.waits_snapshot();
     let holders = d.broker.waits_holders();
     let run_waits = d.broker.run_waits_snapshot();
+    let slots = d.broker.slot_view(now).0;
     x.slot_holders = d
         .broker
         .non_task_holds(now)
@@ -433,8 +450,11 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         let wait = waits.get(&t.id).cloned();
         let hf = holders
             .get(&t.id)
-            .and_then(|(since, depth, position, check)| {
-                health::holder_fact(since, now, *depth, *position, *check)
+            .and_then(|(since, depth, position, check, ids)| {
+                health::holder_fact(since, now, *depth, *position, *check).map(|mut h| {
+                    h.live_in_time = live_in_time(&slots, ids);
+                    h
+                })
             });
         let since_run = age_up(&downs, t.state_entered_at.0.max(last_start), now);
         // A wait beside the step's own lease (a base check's slot) is not in the broker's task
@@ -899,51 +919,14 @@ pub fn open_session(d: &Daemon) -> Option<mason_store::owner_sessions::OwnerSess
         .find(|s| s.kind == KIND)
 }
 
-/// The health session that is working now. One `open` session waits for the owner (its
-/// banner stays) and holds nothing back; only a working one does (s1175).
+/// The health session that is working now. An `open` one is a chat the owner took up again and
+/// holds nothing back; only a working one does (s1175).
 pub fn working_session(d: &Daemon) -> Option<mason_store::owner_sessions::OwnerSessionRow> {
     d.store
         .open_owner_sessions()
         .unwrap_or_default()
         .into_iter()
         .find(|s| s.kind == KIND && s.state == "working")
-}
-
-/// End a health session that has waited for the owner longer than `[health] needs_owner_ttl_m`
-/// as `timed_out`, with an alert. Its keys are fresh again, except that `tick` keeps a key
-/// handled for `health_repeat::REPEAT_MS` while the finding's text is unchanged (task 1986).
-pub fn expire_waiting(d: &Arc<Daemon>, now: u64) {
-    let ttl = d.cfg.health.needs_owner_ttl_m.saturating_mul(60_000);
-    for s in d.store.open_owner_sessions().unwrap_or_default() {
-        if s.kind != KIND || s.state != "open" || s.turns == 0 {
-            continue;
-        }
-        if now.saturating_sub(s.last_ms) <= ttl {
-            continue;
-        }
-        let _ = d
-            .store
-            .add_health("timed_out", "", Some(s.id), "needs_owner", now);
-        let _ = d.store.add_owner_message(
-            s.id,
-            "tool",
-            "no answer from the owner within the time limit: the session ended as timed_out",
-            now,
-        );
-        end_session(d, s.id);
-        crate::attention::intervene(
-            d,
-            "health_session_timed_out",
-            None,
-            WHO,
-            &format!(
-                "health session #{} waited {} min for the owner and was ended",
-                s.id,
-                now.saturating_sub(s.last_ms) / 60_000
-            ),
-            "",
-        );
-    }
 }
 
 /// Whether the task a finding key names (`...:<task>`) has an open diagnosis or cause card.
@@ -967,6 +950,40 @@ fn with_owner(d: &Daemon, f: &Finding) -> bool {
         || f.key.starts_with("proposed:")
         || f.key.starts_with("wait-owner:")
         || has_open_card(d, &f.key)
+        || health_cards(d).iter().any(|c| c.keys.contains(&f.key))
+}
+
+/// A health card the owner has not answered: its task and the findings it is about.
+struct HealthCard {
+    task: u64,
+    keys: Vec<String>,
+}
+
+fn health_cards(d: &Daemon) -> Vec<HealthCard> {
+    let Ok(w) = d.world() else { return vec![] };
+    d.store
+        .diagnoses(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.status == "pending")
+        .filter(|r| {
+            w.tasks
+                .get(&TaskId(r.task))
+                .is_some_and(|t| t.state == State::Proposed)
+        })
+        .filter_map(|r| {
+            let a: Value = serde_json::from_str(&r.args).ok()?;
+            (a["kind"] == KIND).then(|| HealthCard {
+                task: r.task,
+                keys: a["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|k| k.as_str().map(String::from))
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// Whether the step task `t` waits for an approval only the owner gives: of a held change (the
@@ -1005,6 +1022,7 @@ fn carded_numbers(d: &Daemon) -> std::collections::BTreeSet<u64> {
             out.insert(r.task);
         }
     }
+    out.extend(health_cards(d).iter().map(|c| c.task));
     out.extend(
         w.tasks
             .values()
@@ -1039,7 +1057,6 @@ fn only_carded(d: &Daemon, question: &str) -> bool {
 pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
     let (_facts, findings) = report(d, now);
     *d.health_stuck.lock().unwrap_or_else(|e| e.into_inner()) = stuck_tasks(&findings);
-    expire_waiting(d, now);
     note_late_loop(d, now);
     note_update(d, now);
     let keys: Vec<&str> = findings.iter().map(|f| f.key.as_str()).collect();
@@ -1052,23 +1069,22 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
     );
     let limits = &d.cfg.health.limits;
     let since = now.saturating_sub(limits.cooldown_ms);
-    let timed_out: Vec<Option<u64>> = d
-        .store
-        .health_since(&["timed_out"], 0)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.session)
-        .collect();
     let handled: Vec<(String, u64)> = d
         .store
         .health_since(&["handled"], since)
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| !timed_out.contains(&r.session))
         .map(|r| (r.key, r.at_ms))
         .chain(
             crate::health_repeat::unanswered_keys(d, &findings, now)
                 .into_iter()
+                .map(|k| (k, now)),
+        )
+        // A finding whose health card still waits is not asked about again.
+        .chain(
+            health_cards(d)
+                .into_iter()
+                .flat_map(|c| c.keys)
                 .map(|k| (k, now)),
         )
         .collect();
@@ -1370,6 +1386,7 @@ pub fn on_start(d: &Arc<Daemon>) {
             end_session(d, s.id);
         }
     }
+    end_waiting_sessions(d);
     // A recovery session the last daemon took with it starts again (task 2069).
     crate::recovery::restart_lost(d);
     crate::recovery::retry_no_session(d, now_ms());
@@ -1392,6 +1409,31 @@ pub fn on_start(d: &Arc<Daemon>) {
     });
 }
 
+/// End each health session a daemon before decision 4806 kept open for the owner. One the owner
+/// has written in is a chat, and stays.
+fn end_waiting_sessions(d: &Arc<Daemon>) {
+    for s in d.store.open_owner_sessions().unwrap_or_default() {
+        if s.kind != KIND || s.state != "open" || s.turns == 0 {
+            continue;
+        }
+        let wrote = d
+            .store
+            .owner_messages(s.id, 0)
+            .unwrap_or_default()
+            .iter()
+            .any(|m| m.role == "owner");
+        if !wrote {
+            let _ = d.store.add_owner_message(
+                s.id,
+                "tool",
+                "a health session no longer waits for the owner: ended",
+                now_ms(),
+            );
+            end_session(d, s.id);
+        }
+    }
+}
+
 // ---- the session -----------------------------------------------------------------------------
 
 /// The directory a session's checkout lives in.
@@ -1408,7 +1450,8 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
          `mason` read commands and read the store, and you may not change files. If Bash is \
          disabled in your session, the read-only tools `task_state` (a task's steps, last check \
          results with the failing tests, open remote and node runs with poll ages), \
-         `batch_state` (phases, notes, the output tail of a batch's logs) and `node_state` read \
+         `batch_state` (phases, notes, the output tail of a batch's logs), `node_state` and \
+         `slot_state` (who holds and who waits for each slot, with pids and commands) read \
          MASON's live state with no side effects: read the state with them before asking the \
          owner to confirm it.\n\n\
          End with exactly one call of `submit_health`, choosing one or more of: `false_alarm` \
@@ -1419,7 +1462,8 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
     s.push_str(
         "), `proposed` (every possible solution, one entry each, with evidence naming files; the \
          default for anything that needs a code change), `needs_owner` (only the owner can \
-         decide; the recommendation first) or `direct_fix` (only when nothing can land for \
+         decide; the recommendation first; MASON files it as a card and your session ends, so \
+         never wait for an answer) or `direct_fix` (only when nothing can land for \
          MASON's own project; the daemon decides that, not you).\n\n# The report\n",
     );
     let (carded, own): (Vec<&Finding>, Vec<&Finding>) = all.iter().partition(|f| with_owner(d, f));
@@ -1730,19 +1774,28 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     let listed = d.store.owner_session(sid).ok().flatten().map(|r| r.account);
     let session_id = session_id.filter(|_| listed.as_deref() == Some(ran_on.borrow().as_str()));
     let _ = d.store.finish_owner_turn(sid, session_id.as_deref(), now);
-    let waits = apply(d, sid, pid, &submission, now);
+    let asked = apply(d, sid, pid, &submission, now);
+    // A verdict an active challenge refuted goes to the owner, whatever the second one says.
+    if refuted && !asked {
+        let ask = Ask {
+            question: "The challenger refuted this health verdict: look at it?".into(),
+            recommendation: "Read the health session and decide".into(),
+            alternatives: vec![],
+            steps: vec![],
+            evidence: vec![],
+        };
+        let why = submission["summary"].as_str().unwrap_or("");
+        let said = match file_card(d, sid, pid, &ask, why, now) {
+            Ok(n) => format!("card filed on #{n}"),
+            Err(why) => format!("the card was not filed: {why}"),
+        };
+        let _ = d.store.add_owner_message(sid, "tool", &said, now_ms());
+    }
     if challenged && mode == crate::challenge::Mode::Shadow {
         // After the verdict was carried out, on its own thread and checkout: nothing changes.
         shadow_challenge(d, &project, sid, text, submission);
     }
-    // A verdict an active challenge refuted goes to the owner, whatever the second one says.
-    if waits || refuted {
-        // The session stays open for the owner, who can write in it.
-        let _ = d.store.keep_owner_session_open(sid, now);
-        d.poke();
-    } else {
-        end_session(d, sid);
-    }
+    end_session(d, sid);
 }
 
 /// Store a health session's challenge in the health log (kind `challenge`).
@@ -1788,14 +1841,159 @@ fn shadow_challenge(
         });
 }
 
-/// Do what a verdict says. Returns whether the owner is needed (the session stays open).
+/// What a health session puts to the owner.
+struct Ask {
+    question: String,
+    /// The recommended option.
+    recommendation: String,
+    alternatives: Vec<String>,
+    /// Carried out by the owner, with the recommendation.
+    steps: Vec<mason_adapter_api::card::OwnerStep>,
+    evidence: Vec<String>,
+}
+
+impl Ask {
+    fn new(question: &str, recommendation: &str) -> Ask {
+        Ask {
+            question: question.into(),
+            recommendation: recommendation.into(),
+            alternatives: vec![],
+            steps: vec![],
+            evidence: vec![],
+        }
+    }
+}
+
+/// The findings session `sid` was started for, as `(key, summary)`.
+fn session_findings(d: &Daemon, sid: u64) -> Vec<(String, String)> {
+    d.store
+        .health_since(&["handled"], 0)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.session == Some(sid))
+        .map(|r| (r.key, r.detail))
+        .collect()
+}
+
+/// File `ask` as an ordinary decision card on a proposed task of MASON's own project, so that
+/// the monitors, triage and the low-risk screen treat it as any other card. Returns the task.
+fn file_card(
+    d: &Arc<Daemon>,
+    sid: u64,
+    pid: ProjectId,
+    ask: &Ask,
+    summary: &str,
+    now: u64,
+) -> Result<u64, String> {
+    use mason_adapter_api::card::{
+        option_who, truncate, Card, CardOption, Origin, ASK_MAX, EVIDENCE_LINES, EVIDENCE_LINE_MAX,
+        OPTION_MAX, WHY_MAX,
+    };
+    let found = session_findings(d, sid);
+    let mut options = vec![CardOption {
+        label: truncate(&ask.recommendation, OPTION_MAX),
+        recommended: true,
+        who: option_who(!ask.steps.is_empty(), &[]),
+        owner_steps: ask.steps.clone(),
+        wait_for: vec![],
+    }];
+    let mut others: Vec<String> = ask.alternatives.iter().take(3).cloned().collect();
+    if others.is_empty() {
+        others.push("Leave it as it is".into());
+    }
+    options.extend(others.iter().map(|o| CardOption {
+        label: truncate(o, OPTION_MAX),
+        who: option_who(false, &[]),
+        ..Default::default()
+    }));
+    let mut evidence: Vec<String> = vec![];
+    if ask.recommendation.chars().count() > OPTION_MAX {
+        evidence.push(format!("Recommended: {}", ask.recommendation));
+    }
+    evidence.extend(ask.evidence.iter().cloned());
+    evidence.extend(found.iter().map(|(k, s)| format!("{k}: {s}")));
+    let evidence: Vec<String> = evidence
+        .iter()
+        .take(EVIDENCE_LINES)
+        .map(|l| truncate(l, EVIDENCE_LINE_MAX))
+        .collect();
+    let first = ask.question.lines().next().unwrap_or("");
+    let body = format!(
+        "Health session #{sid} needs a decision. Answer its card; this task is not work to \
+         approve.\n\n{}\n\nRecommended: {}\n\n{summary}\n\n{}\n",
+        ask.question,
+        ask.recommendation,
+        evidence.join("\n")
+    );
+    let appended = d
+        .emit(EventKind::TaskFiled {
+            project: pid,
+            title: truncate(&format!("Health: {first}"), 120),
+            body,
+            priority: Priority::Normal,
+            // It repeats log and test text.
+            trust: TrustSource::OwnerAgent,
+            explored: false,
+            proposed: true,
+            blockers: vec![],
+            not_before: None,
+        })
+        .map_err(|e| e.to_string())?;
+    let task = appended
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .ok_or("the task was not created")?;
+    let keys: Vec<&String> = found.iter().map(|(k, _)| k).collect();
+    let args = json!({"kind": KIND, "session": sid, "keys": keys, "tasks": [task.0],
+                      "summary": summary});
+    let mut card = Card {
+        ask: truncate(&ask.question, ASK_MAX),
+        why: truncate(summary.trim(), WHY_MAX),
+        options,
+        evidence,
+        links: vec![],
+        key: String::new(),
+        origin: Origin::Agent,
+        problems: vec![],
+        multi_select: false,
+    };
+    d.store
+        .add_diagnosis_with_card(
+            task.0,
+            KIND,
+            &args.to_string(),
+            "pending",
+            (now, now),
+            move |id| {
+                card.key = format!("diagnosis:{id}");
+                let mut v = card.to_json();
+                for o in v["options"].as_array_mut().into_iter().flatten() {
+                    o["action"] = json!({"action": "acknowledge"});
+                }
+                Some(v.to_string())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = d
+        .store
+        .add_health("carded", "", Some(sid), &task.0.to_string(), now);
+    d.poke();
+    crate::triage::on_failure_card(d, task);
+    Ok(task.0)
+}
+
+/// Do what a verdict says. Returns whether the owner is needed (a card is filed).
 pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64) -> bool {
     let say = |t: &str| {
         let _ = d.store.add_owner_message(sid, "agent", t, now_ms());
     };
     let mut kinds: Vec<&str> = vec![];
     let mut lines: Vec<String> = vec![];
-    let mut needs: Option<(String, String)> = None;
+    let mut needs: Option<Ask> = None;
     say(a["summary"].as_str().unwrap_or(""));
 
     if let Some(fa) = a.get("false_alarm").filter(|v| v.is_object()) {
@@ -1866,11 +2064,20 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
                 "owner_steps",
                 &mut vec![],
             );
-            let mut rec = n["recommendation"].as_str().unwrap_or("").to_string();
-            for (i, st) in steps.iter().enumerate() {
-                rec.push_str(&format!("\n{}", crate::ownersteps::step_text(i, st)));
-            }
-            needs = Some((question.to_string(), rec));
+            let strings = |k: &str| -> Vec<String> {
+                n[k].as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .filter(|x| !x.trim().is_empty())
+                    .collect()
+            };
+            needs = Some(Ask {
+                alternatives: strings("alternatives"),
+                evidence: strings("evidence"),
+                steps,
+                ..Ask::new(question, n["recommendation"].as_str().unwrap_or(""))
+            });
         }
     }
     if let Some(f) = a.get("direct_fix").filter(|v| v.is_object()) {
@@ -1878,24 +2085,44 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
         match direct_fix(d, sid, f, now) {
             Ok(line) => {
                 lines.push(line.clone());
-                needs = Some(("A fix is ready on a branch and needs landing".into(), line));
+                needs = Some(Ask::new(
+                    "A fix is ready on a branch and needs landing",
+                    &line,
+                ));
             }
             Err(why) => {
                 lines.push(format!("direct fix refused: {why}"));
                 if needs.is_none() {
-                    needs = Some((
-                        format!("The direct fix was not made: {why}"),
-                        a["summary"].as_str().unwrap_or("").to_string(),
+                    needs = Some(Ask::new(
+                        &format!("The direct fix was not made: {why}"),
+                        a["summary"].as_str().unwrap_or(""),
                     ));
                 }
             }
         }
     }
+    // The recommendation with its steps, as the transcript and the health log show it.
+    let recommendation = needs.as_ref().map(|n| {
+        let mut rec = n.recommendation.clone();
+        for (i, st) in n.steps.iter().enumerate() {
+            rec.push_str(&format!("\n{}", crate::ownersteps::step_text(i, st)));
+        }
+        rec
+    });
+    if let Some(n) = &needs {
+        say(&format!(
+            "Needs you: {}\nRecommended: {}",
+            n.question,
+            recommendation.as_deref().unwrap_or("")
+        ));
+        let summary = a["summary"].as_str().unwrap_or("");
+        lines.push(match file_card(d, sid, self_pid, n, summary, now) {
+            Ok(task) => format!("card filed on #{task}"),
+            Err(why) => format!("the card was not filed: {why}"),
+        });
+    }
     for l in &lines {
         let _ = d.store.add_owner_message(sid, "tool", l, now_ms());
-    }
-    if let Some((q, r)) = &needs {
-        say(&format!("Needs you: {q}\nRecommended: {r}"));
     }
     let _ = d.store.add_health(
         "verdict",
@@ -1903,8 +2130,8 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
         Some(sid),
         &json!({
             "summary": a["summary"], "outcomes": lines,
-            "question": needs.as_ref().map(|n| n.0.clone()),
-            "recommendation": needs.as_ref().map(|n| n.1.clone()),
+            "question": needs.as_ref().map(|n| n.question.clone()),
+            "recommendation": recommendation,
         })
         .to_string(),
         now,
@@ -2426,35 +2653,6 @@ fn make_fix(
 }
 
 // ---- views and history -------------------------------------------------------------------------
-
-/// The header banner: a health session that waits for the owner. `(session, text)`.
-pub fn banner(
-    d: &Daemon,
-    sessions: &[mason_store::owner_sessions::OwnerSessionRow],
-) -> Option<(u64, String)> {
-    let s = sessions
-        .iter()
-        .find(|s| s.kind == KIND && s.state == "open")?;
-    let detail = d
-        .store
-        .health_since(&["verdict"], 0)
-        .unwrap_or_default()
-        .into_iter()
-        .rev()
-        .find(|r| r.session == Some(s.id))
-        .and_then(|r| serde_json::from_str::<Value>(&r.detail).ok());
-    let text = detail
-        .as_ref()
-        .and_then(|v| v["question"].as_str().map(String::from))
-        .or_else(|| {
-            detail
-                .as_ref()
-                .and_then(|v| v["summary"].as_str().map(String::from))
-        })
-        .unwrap_or_else(|| "the pipeline health session needs you".into());
-    let line = text.lines().next().unwrap_or("").to_string();
-    Some((s.id, format!("Pipeline health #{}: {line}", s.id)))
-}
 
 /// `mason health` / `GET /health`: the report as it is now, JSON.
 pub fn report_json(d: &Arc<Daemon>, now: u64) -> Value {

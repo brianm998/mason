@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Read-only answers about MASON's own state for the `task_state`, `batch_state` and
-//! `node_state` tools (task 1495). A read-only step (health, explore, diagnose, triage) has no
+//! Read-only answers about MASON's own state for the `task_state`, `batch_state`,
+//! `node_state` and `slot_state` tools (task 1495). A read-only step (health, explore, diagnose, triage) has no
 //! Bash and no `mason` CLI, so these are how it reads a task's steps and checks, its open
 //! remote and node runs, a batch's phases and log tail, and a node's last answer, instead of
 //! asking the owner to confirm them. Nothing here writes. Every answer is fenced as data: it
@@ -12,6 +12,7 @@ use mason_core::TaskId;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The most characters one answer holds.
 const MAX_ANSWER: usize = 12_000;
@@ -37,6 +38,7 @@ pub fn answer(d: &Daemon, tool: &str, args: &Value) -> Result<String, String> {
         ("task_state", Some(id)) => task_state(d, id),
         ("batch_state", Some(id)) => batch_state(d, id),
         ("node_state", _) => node_state(d, args["name"].as_str()),
+        ("slot_state", _) => slot_state(d, args["resource"].as_str()),
         _ => Err(format!("{tool}: no such state tool or no id")),
     }
 }
@@ -255,6 +257,9 @@ pub fn batch_state(d: &Daemon, id: u64) -> Result<String, String> {
             now.saturating_sub(p.at) / 60_000
         ));
     }
+    if b.finished_at.is_none() && b.phase == "promoting" {
+        s.push_str(&push_line(d, &b.project));
+    }
     let dir = d
         .cfg
         .task_dir(0)
@@ -296,6 +301,10 @@ pub fn node_state(d: &Daemon, name: Option<&str>) -> Result<String, String> {
     let mut s = String::new();
     for r in rows.iter().filter(|r| name.is_none_or(|n| r.name == n)) {
         s.push_str(&format!("node {} ({}:{}): ", r.name, r.host, r.port));
+        let addr = views
+            .get(&r.nid)
+            .and_then(|v| v.addr.clone())
+            .unwrap_or_else(|| format!("{}:{}", r.host, r.port));
         match views.get(&r.nid) {
             None => s.push_str("paired, not asked yet\n"),
             Some(v) => {
@@ -313,6 +322,7 @@ pub fn node_state(d: &Daemon, name: Option<&str>) -> Result<String, String> {
                 }
             }
         }
+        s.push_str(&relay_line(&addr));
     }
     if s.is_empty() {
         return Err(match name {
@@ -327,6 +337,218 @@ pub fn node_state(d: &Daemon, name: Option<&str>) -> Result<String, String> {
         });
     }
     Ok(fence("STATE OF NODES", &s))
+}
+
+/// Whether the coordinator reaches a node at `addr` through a relay on this machine, and
+/// whether that relay accepts a connection now.
+fn relay_line(addr: &str) -> String {
+    use std::net::{TcpStream, ToSocketAddrs};
+    if !crate::nodes::is_loopback(addr) {
+        return format!("    relay: none, reached directly at {addr}\n");
+    }
+    let answers = addr.to_socket_addrs().is_ok_and(|mut a| {
+        a.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok())
+    });
+    format!(
+        "    relay: a local relay at {addr}; the relay {}\n",
+        if answers {
+            "answers"
+        } else {
+            "does not answer"
+        }
+    )
+}
+
+/// A `git ... push` of this daemon in `ps -axo pid=,ppid=,etime=,command=` output that pushes
+/// to branch `base`: its pid and elapsed time. `me` is the daemon's pid.
+fn push_in(ps: &str, me: u32, base: &str) -> Vec<(u32, String)> {
+    let rows: Vec<(u32, u32, &str, Vec<&str>)> = ps
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let pid = w.next()?.parse().ok()?;
+            let ppid = w.next()?.parse().ok()?;
+            let etime = w.next()?;
+            Some((pid, ppid, etime, w.collect()))
+        })
+        .collect();
+    let parents: std::collections::HashMap<u32, u32> = rows.iter().map(|r| (r.0, r.1)).collect();
+    let mine = |mut pid: u32| {
+        for _ in 0..16 {
+            match parents.get(&pid) {
+                Some(p) if *p == me => return true,
+                Some(p) => pid = *p,
+                None => return false,
+            }
+        }
+        false
+    };
+    let target = format!(":refs/heads/{base}");
+    rows.iter()
+        .filter(|(pid, _, _, args)| {
+            let git = args
+                .iter()
+                .position(|a| a.rsplit('/').next() == Some("git"));
+            git.is_some_and(|i| args[i..].contains(&"push"))
+                && args.iter().any(|a| a.ends_with(&target))
+                && mine(*pid)
+        })
+        .map(|(pid, _, etime, _)| (*pid, etime.to_string()))
+        .collect()
+}
+
+/// Whether a `git push` of a promoting batch of `project` is running, and for how long.
+fn push_line(d: &Daemon, project: &str) -> String {
+    let Some(p) = d.project_id_by_name(project).and_then(|id| d.project(id)) else {
+        return "git push: unknown (no such project)\n".into();
+    };
+    let Some(ps) = crate::node_mem::command_text_within(
+        "/bin/ps",
+        &["-axo", "pid=,ppid=,etime=,command="],
+        Duration::from_secs(10),
+    ) else {
+        return "git push: unknown (the process table could not be read)\n".into();
+    };
+    match push_in(&ps, std::process::id(), &p.base).first() {
+        Some((pid, etime)) => {
+            format!("git push: running (pid {pid}), started {etime} ago\n")
+        }
+        None => "git push: none running\n".into(),
+    }
+}
+
+/// `ps` output of one field of `pid`, trimmed; empty when it cannot be read.
+fn ps_of(pid: u32, field: &str) -> String {
+    crate::node_mem::command_text_within(
+        "/bin/ps",
+        &["-o", field, "-p", &pid.to_string()],
+        Duration::from_secs(10),
+    )
+    .map(|t| t.trim().to_string())
+    .unwrap_or_default()
+}
+
+/// The batch a lease label names (`... b<batch>-...`).
+fn batch_of(label: &str) -> Option<u64> {
+    label
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .find_map(|t| {
+            let (n, _) = t.strip_prefix('b')?.split_once('-')?;
+            n.parse().ok()
+        })
+}
+
+fn owner_of(task: Option<u64>, label: &str) -> String {
+    match (task, batch_of(label)) {
+        (_, Some(b)) => format!("batch {b}"),
+        (Some(t), None) => format!("task #{t}"),
+        (None, None) => "no task or batch".into(),
+    }
+}
+
+pub fn slot_state(d: &Daemon, resource: Option<&str>) -> Result<String, String> {
+    let (holders, waiting) = d.broker.slot_view(now_ms());
+    let wanted = |units: &std::collections::BTreeMap<String, u32>| {
+        resource.is_none_or(|r| units.contains_key(r))
+    };
+    let units = |u: &std::collections::BTreeMap<String, u32>| {
+        u.iter()
+            .map(|(r, n)| format!("{r}={n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut s = String::from("Holders (longest held first):\n");
+    let held: Vec<_> = holders.iter().filter(|h| wanted(&h.units)).collect();
+    if held.is_empty() {
+        s.push_str("- none\n");
+    }
+    for h in held {
+        s.push_str(&format!(
+            "- \"{}\" ({}) holds {} for {} min{}\n",
+            h.label,
+            owner_of(h.task, &h.label),
+            units(&h.units),
+            h.held_ms / 60_000,
+            h.expected_ms.map_or_else(
+                || "; no measured time".to_string(),
+                |e| format!("; measured time {} min", e / 60_000)
+            ),
+        ));
+        if h.pid == 0 {
+            s.push_str(if h.daemon_held {
+                "    pid: none, MASON holds it for its own step or an adopted run\n"
+            } else {
+                "    pid: unknown\n"
+            });
+        } else if mason_step_host::registry::pid_alive(h.pid) {
+            let command: String = ps_of(h.pid, "command=").chars().take(200).collect();
+            s.push_str(&format!(
+                "    pid {}: alive\n    command: {command}\n",
+                h.pid
+            ));
+        } else {
+            s.push_str(&format!("    pid {}: not alive\n", h.pid));
+        }
+        if h.interactive {
+            let mut by = h.origin.clone().unwrap_or_else(|| "unknown".into());
+            if h.pid != 0 {
+                let user = ps_of(h.pid, "user=");
+                if !user.is_empty() {
+                    by.push_str(&format!(", user {user}"));
+                }
+                if let Ok(parent) = ps_of(h.pid, "ppid=").parse::<u32>() {
+                    let from: String = ps_of(parent, "command=").chars().take(200).collect();
+                    by.push_str(&format!(", parent pid {parent}: {from}"));
+                }
+            }
+            s.push_str(&format!("    interactive, started by {by}\n"));
+        }
+    }
+    s.push_str("\nWaiting (in the order they are served):\n");
+    let waiters: Vec<_> = waiting.iter().filter(|w| wanted(&w.units)).collect();
+    if waiters.is_empty() {
+        s.push_str("- none\n");
+    }
+    for (i, w) in waiters.iter().enumerate() {
+        s.push_str(&format!(
+            "{}. \"{}\" ({}) wants {}, waiting {} min\n",
+            i + 1,
+            w.label,
+            owner_of(w.task, &w.label),
+            units(&w.units),
+            w.waited_ms / 60_000
+        ));
+    }
+    Ok(fence("STATE OF SLOTS", &s))
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+
+    #[test]
+    fn a_push_to_the_base_by_this_daemon_is_found() {
+        let ps = "  10     1 01:00 masond\n\
+                  20    10 00:05 /usr/libexec/git -c a=b push --porcelain -- origin abc:refs/heads/develop\n\
+                  30    99 00:09 git push --porcelain -- origin abc:refs/heads/develop\n\
+                  40    10 00:01 git fetch origin\n";
+        assert_eq!(push_in(ps, 10, "develop"), [(20, "00:05".to_string())]);
+        assert!(push_in(ps, 10, "main").is_empty());
+    }
+
+    #[test]
+    fn a_node_at_another_address_is_reached_directly() {
+        assert_eq!(
+            relay_line("192.0.2.1:7000"),
+            "    relay: none, reached directly at 192.0.2.1:7000\n"
+        );
+    }
+
+    #[test]
+    fn a_batch_label_names_its_batch() {
+        assert_eq!(batch_of("b42-r1-lint"), Some(42));
+        assert_eq!(batch_of("#7 build"), None);
+    }
 }
 
 #[cfg(test)]
