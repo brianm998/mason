@@ -1095,6 +1095,15 @@ fn run_suite_observed(
         report,
         &mut credited_note,
     );
+    // A suite that no runner took, or that GitHub failed, is no wait and no red (decision 4756).
+    if may_leave_to_landing(who, suite) {
+        if let SuiteRun::Network { line, .. } = &res {
+            if !line.starts_with(BASE_UNKNOWN_MARK) {
+                let why = line.strip_prefix(INFRA_MARK).unwrap_or(line);
+                res = run::left_to_landing(&suite.name, why);
+            }
+        }
+    }
     if let Some(note) = credited_note {
         match &mut res {
             SuiteRun::Done { notes, .. } => notes.insert(0, note),
@@ -1129,6 +1138,12 @@ fn write_left_list(
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, file)
+}
+
+/// A task's own run of a suite that may be left to landing: rather than wait, the step goes on and
+/// leaves the suite to landing (decision 4756). A landing batch's run waits as any run does.
+fn may_leave_to_landing(who: &Who, suite: &Suite) -> bool {
+    who.task.is_some() && suite.may_be_left_to_landing()
 }
 
 /// [`run_suite_observed`], and the note of the credit it used, if any (decision 2893).
@@ -1327,6 +1342,20 @@ fn run_suite_credited(
         }
         e
     };
+    // A Windows or Linux suite placed on this machine (no GitHub to send it to) would prove
+    // nothing about that system.
+    let elsewhere = suite
+        .runs_on
+        .as_deref()
+        .is_some_and(|r| crate::remote::foreign_os(r, crate::nodes::host_os()));
+    if may_leave_to_landing(who, suite) && elsewhere {
+        let task = who.task.map(|(t, _)| t.0);
+        if let crate::place::Place::Local { why, .. } =
+            crate::place::place_of(d, &who.project, task, suite, "suite")
+        {
+            return infra_run(&why, why.clone());
+        }
+    }
     let limit = suite.timeout.unwrap_or(Duration::from_secs(1800));
     let mut attempt = 0u32;
     let mut recovered: Option<Recovered> = None;
@@ -1376,6 +1405,11 @@ fn run_suite_credited(
             }
             Stop::Gone => return SuiteRun::Gone,
             Stop::No => {}
+        }
+        if waiting && may_leave_to_landing(who, suite) {
+            on_wait(None);
+            let why = "the run failed outside the code";
+            return infra_run(why, why.to_string());
         }
         // A bounded wait: the environment did not come back in `env_wait`.
         if waiting {
@@ -1539,6 +1573,18 @@ fn run_suite_credited(
             Err(e) if host_error(d.is_shutting_down(), &e) == HostErr::Gone => {
                 env_down(who, def, suite, cwd, dev.as_ref());
                 return SuiteRun::Gone;
+            }
+            Err(e)
+                if may_leave_to_landing(who, suite)
+                    && (crate::remote::awaits_approval(&e).is_some()
+                        || crate::remote::environmental(&e).is_some()) =>
+            {
+                env_down(who, def, suite, cwd, dev.as_ref());
+                note_phase(who, &suite.name, "wait", hosted_from, now_ms(), None);
+                let why = crate::remote::awaits_approval(&e)
+                    .or_else(|| crate::remote::environmental(&e))
+                    .unwrap_or_default();
+                return infra_run(why, why.to_string());
             }
             Err(e) if crate::remote::awaits_approval(&e).is_some() => {
                 // Not an outage (#4255): no limit, no round, and nothing held meanwhile.

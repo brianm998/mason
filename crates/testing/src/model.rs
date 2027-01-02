@@ -235,6 +235,29 @@ pub struct Suite {
     pub check: Option<String>,
 }
 
+/// The `level` of a suite that checks the build for a system this pipeline mostly does not run on
+/// (`windows-check`). A task's test step runs it but never waits long for it: with no runner in
+/// time, or when GitHub fails, the step goes on without a verdict and the landing tier decides
+/// (decision 4756).
+pub const PORTABILITY_LEVEL: &str = "portability";
+
+/// The longest a task's test step waits for a runner for a [`PORTABILITY_LEVEL`] suite.
+pub const NO_RUNNER_CAP: Duration = Duration::from_secs(300);
+
+impl Suite {
+    /// How long a task's test step waits for a runner for this suite, for a project whose
+    /// `[remote_runs] pickup_timeout` is `pickup`: at most [`NO_RUNNER_CAP`]. `None`: as long as
+    /// for any suite. Landing's own run is not bounded by it.
+    pub fn no_runner_wait(&self, pickup: Duration) -> Option<Duration> {
+        (self.level == PORTABILITY_LEVEL).then(|| pickup.min(NO_RUNNER_CAP))
+    }
+
+    /// May a task's test step leave this suite to landing ([`Suite::no_runner_wait`])?
+    pub fn may_be_left_to_landing(&self) -> bool {
+        self.level == PORTABILITY_LEVEL
+    }
+}
+
 /// The `run_check` names a suite's `check` key may take.
 pub const CHECK_KINDS: &[&str] = &["build", "unit"];
 
