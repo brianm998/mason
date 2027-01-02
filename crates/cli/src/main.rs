@@ -5365,6 +5365,9 @@ fn main() {
                     if let Some(l) = t["testing"]["effective"].as_str() {
                         println!("            {l}");
                     }
+                    for l in fix_cause_lines(&t) {
+                        println!("  {l}");
+                    }
                     if let Some(l) = hosts::running_line(&t["running_on"]) {
                         println!("  {l}");
                     }
@@ -7170,6 +7173,60 @@ fn print_prompt_cache(v: &serde_json::Value) {
     }
 }
 
+/// `task show`'s "caused by" and "later fixed by" lines (#5055).
+fn fix_cause_lines(t: &serde_json::Value) -> Vec<String> {
+    let mut out = vec![];
+    let causes: Vec<String> = t["caused_by"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let (kind, id) = (c["kind"].as_str().unwrap_or("?"), &c["id"]);
+            let id = id.as_str().unwrap_or("?");
+            let how = c["how"].as_str().unwrap_or("?");
+            match kind {
+                "commit" => format!("commit {id} ({how})"),
+                _ => format!("{kind} #{id} ({how})"),
+            }
+        })
+        .collect();
+    if !causes.is_empty() {
+        out.push(format!("caused by {}", causes.join(", ")));
+    }
+    let fixes: Vec<String> = t["later_fixed_by"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| format!("#{} ({})", f["task"], f["how"].as_str().unwrap_or("?")))
+        .collect();
+    if !fixes.is_empty() {
+        out.push(format!("later fixed by {}", fixes.join(", ")));
+    }
+    out
+}
+
+/// "later fixed: 2 of 10 landed (20%); by testing level: medium 2/9, full 0/1" (#5055).
+fn escaped_line(e: &serde_json::Value) -> String {
+    let landed = e["landed"].as_u64().unwrap_or(0);
+    if landed == 0 {
+        return "later fixed: no landed task in the window".into();
+    }
+    let share = e["share"].as_f64().unwrap_or(0.0) * 100.0;
+    let levels: Vec<String> = ["none", "smoke", "medium", "full"]
+        .iter()
+        .filter_map(|l| {
+            let r = &e["by_testing_level"][l];
+            let n = r["landed"].as_u64().filter(|n| *n > 0)?;
+            Some(format!("{l} {}/{n}", r["later_fixed"]))
+        })
+        .collect();
+    format!(
+        "later fixed: {} of {landed} landed ({share:.0}%); by testing level: {}",
+        e["later_fixed"],
+        levels.join(", ")
+    )
+}
+
 /// The per-project numbers of the digest (s255): p90 beside the median, send-backs per landed
 /// task by class, retries by failure class, test-step run times, and what is not recorded.
 fn print_digest_projects(r: &serde_json::Value) {
@@ -7207,6 +7264,7 @@ fn print_digest_projects(r: &serde_json::Value) {
             })
             .collect();
         println!("    send-backs: {}", parts.join(", "));
+        println!("    {}", escaped_line(&p["escaped_bugs"]));
         let retries = p["retries_by_failure_class"]
             .as_object()
             .cloned()

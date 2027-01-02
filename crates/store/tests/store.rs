@@ -2357,3 +2357,41 @@ fn a_background_read_never_takes_a_reserved_connection() {
     });
     assert_eq!(s.reader_stats().shared.in_use, 0);
 }
+
+#[test]
+fn fix_causes_survive_a_restart_and_read_back_by_fix_and_by_cause() {
+    let (_dir, p) = db();
+    let row = |fix_task, kind: &str, id: &str, how: &str| mason_store::FixCauseRow {
+        fix_task,
+        project: "scratch".into(),
+        cause_kind: kind.into(),
+        cause_id: id.into(),
+        how: how.into(),
+        at_ms: 7,
+    };
+    {
+        let s = Store::open(&p).unwrap();
+        s.add_fix_cause(&row(9, "batch", "3", "first_bad")).unwrap();
+        s.add_fix_cause(&row(9, "task", "4", "first_bad")).unwrap();
+        // The same fix, cause and way of finding it is kept once.
+        s.add_fix_cause(&row(9, "task", "4", "first_bad")).unwrap();
+        s.add_fix_cause(&row(10, "task", "4", "diagnosis")).unwrap();
+    }
+    let s = Store::open(&p).unwrap();
+    assert_eq!(
+        s.causes_of_fix(9).unwrap(),
+        vec![
+            row(9, "batch", "3", "first_bad"),
+            row(9, "task", "4", "first_bad")
+        ]
+    );
+    assert_eq!(
+        s.fixes_of_cause("task", "4").unwrap(),
+        vec![
+            row(9, "task", "4", "first_bad"),
+            row(10, "task", "4", "diagnosis")
+        ]
+    );
+    assert_eq!(s.task_causes().unwrap().len(), 2);
+    assert!(s.fixes_of_cause("batch", "4").unwrap().is_empty());
+}
