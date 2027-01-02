@@ -5,7 +5,7 @@
 
 use mason_scheduler::{
     explain, CpuGate, Kind, Ledger, Needs, PolicyGate, Rank, StallGate, ThermalGate, ThermalHold,
-    WaitCause,
+    WaitCause, UNKNOWN_EXPECTED_MS,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -142,15 +142,46 @@ proptest! {
                 // waiting only by using units that waiter does not need. Whatever the earlier
                 // waiters need is still free after this grant. Nothing machine-class passes a
                 // waiting exclusive job, and an exclusive job passes no machine-class waiter.
-                let earlier: Vec<&Needs> = before
+                let waits_ahead: Vec<u64> = before
                     .waiting
                     .iter()
                     .filter(|w| !p.grants.contains(&w.id) && ranks[&w.id] < ranks[g])
-                    .map(|w| &needs_of[&w.id])
+                    .map(|w| w.id)
                     .collect();
+                let earlier: Vec<&Needs> = waits_ahead.iter().map(|w| &needs_of[w]).collect();
+                // #5045: work assumed done before the machine drains may pass a waiting
+                // exclusive job. The drain is the latest assumed end of the machine holders,
+                // those granted ahead of it in this pass among them.
+                let first_exclusive = before
+                    .waiting
+                    .iter()
+                    .filter(|w| !p.grants.contains(&w.id) && needs_of[&w.id].exclusive)
+                    .map(|w| ranks[&w.id])
+                    .min();
+                let drain = first_exclusive.map(|x| {
+                    let held = before
+                        .holders
+                        .iter()
+                        .map(|h| (h.since, &h.needs));
+                    let new = p
+                        .grants
+                        .iter()
+                        .filter(|o| ranks[*o] < x)
+                        .map(|o| (now, &needs_of[o]));
+                    held.chain(new)
+                        .filter(|(_, n)| uses_machine(n))
+                        .map(|(since, n)| {
+                            let ms = l.assumed_ms(n, None);
+                            if since + ms < now { now + ms } else { since + ms }
+                        })
+                        .max()
+                        .unwrap_or(0)
+                });
+                let backfill = !needs_of[g].exclusive
+                    && drain.is_some_and(|end| now + l.assumed_ms(&needs_of[g], None) < end);
                 for w in &earlier {
                     prop_assert!(
-                        !machine_conflict(&needs_of[g], w),
+                        backfill || !machine_conflict(&needs_of[g], w),
                         "{} passed an exclusive conflict", g
                     );
                 }
@@ -158,8 +189,18 @@ proptest! {
                     // s471: a waiter sets aside only what it is short of. Here that is the
                     // resources its holders alone leave too little of; the planner tests
                     // cover the first-in-line and behind-a-reservation cases.
-                    let reserved: u32 = earlier
+                    // What cannot start before the drain holds nothing back from backfill.
+                    let after_drain = |w: &u64| {
+                        let n = &needs_of[w];
+                        n.exclusive
+                            || (first_exclusive.is_some_and(|x| ranks[w] > x)
+                                && uses_machine(n)
+                                && drain.is_some_and(|end| now + l.assumed_ms(n, None) >= end))
+                    };
+                    let reserved: u32 = waits_ahead
                         .iter()
+                        .filter(|w| !(backfill && after_drain(w)))
+                        .map(|w| &needs_of[w])
                         .filter(|w| {
                             w.amounts.iter().any(|(k, a)| {
                                 before.used.get(k).copied().unwrap_or(0) + a
@@ -278,6 +319,9 @@ fn a_compile_passes_a_waiting_test_suite_but_nothing_passes_an_exclusive_job() {
     // nothing machine-class may pass it.
     let excl = l.submit(rank(4, 4), Needs::exclusive(), "#4", 2);
     let late = l.submit(rank(5, 5), Needs::of(&[("compile", 1)]), "#5", 3);
+    // Longer than the holders are assumed to last, so it is not done before the machine
+    // drains (#5045).
+    l.set_expected(late, Some(2 * UNKNOWN_EXPECTED_MS));
     let p = l.schedule(4, None, None);
     assert!(p.grants.is_empty(), "granted {:?}", p.grants);
     assert!(matches!(
@@ -1062,7 +1106,7 @@ fn short_work_runs_while_the_machine_drains_and_long_or_unknown_work_waits() {
 }
 
 #[test]
-fn nothing_passes_a_waiting_exclusive_request_when_a_holder_has_no_estimate() {
+fn a_holder_with_no_estimate_is_assumed_to_end_so_short_work_passes() {
     let (mut l, x) = draining(None);
     let c = l.submit(
         Rank::new(false, 3, 2, 2, 2, false),
@@ -1072,9 +1116,84 @@ fn nothing_passes_a_waiting_exclusive_request_when_a_holder_has_no_estimate() {
     );
     l.set_expected(c, Some(10));
     let p = l.schedule(100, None, None);
-    assert!(p.grants.is_empty(), "{p:?}");
-    assert_eq!(p.waits[&c].cause, WaitCause::Exclusive);
+    assert_eq!(p.grants, vec![c], "{p:?}");
     assert!(p.waits.contains_key(&x));
+}
+
+/// The named resource the exclusive request waits for is set aside from long work only.
+#[test]
+fn short_work_on_a_resource_the_exclusive_request_names_still_starts() {
+    let mut l = Ledger::new();
+    l.set_capacity("compile", 3, Kind::Machine);
+    l.set_capacity("test-suite", 2, Kind::Machine);
+    let h = work(&mut l, 1, &[("test-suite", 1)], Some(1_000), 0);
+    assert_eq!(l.schedule(0, None, None).grants, vec![h]);
+    let mut all = Needs::of(&[("test-suite", 2)]);
+    all.exclusive = true;
+    let x = l.submit(Rank::new(false, 2, 2, 1, 1, false), all, "exclusive", 50);
+    let long = work(&mut l, 2, &[("test-suite", 1)], Some(2_000), 100);
+    let short = work(&mut l, 3, &[("test-suite", 1)], Some(500), 100);
+    let p = l.schedule(100, None, None);
+    assert_eq!(p.grants, vec![short], "{p:?}");
+    assert!(p.waits.contains_key(&x));
+    assert_eq!(p.waits[&long].blocker.as_ref().map(|b| b.id), Some(x));
+    assert_eq!(p.waits[&long].drains_at, Some(1_000));
+}
+
+#[test]
+fn work_with_no_estimate_uses_its_history_and_passes_when_short() {
+    let mut l = Ledger::new();
+    l.set_capacity("compile", 3, Kind::Machine);
+    l.set_capacity("test-suite", 2, Kind::Machine);
+    // One compile was measured at 300, one test suite at 5_000.
+    let c = work(&mut l, 1, &[("compile", 1)], None, 0);
+    let s = work(&mut l, 2, &[("test-suite", 1)], None, 0);
+    assert_eq!(l.schedule(0, None, None).grants, vec![c, s]);
+    l.release(c);
+    l.schedule(300, None, None);
+    l.release(s);
+    l.schedule(5_000, None, None);
+    let h = work(&mut l, 3, &[("test-suite", 1)], Some(1_000), 10_000);
+    assert_eq!(l.schedule(10_000, None, None).grants, vec![h]);
+    let x = l.submit(
+        Rank::new(false, 2, 2, 1, 1, false),
+        Needs::exclusive(),
+        "exclusive",
+        10_050,
+    );
+    let short = work(&mut l, 4, &[("compile", 1)], None, 10_100);
+    let long = work(&mut l, 5, &[("test-suite", 1)], None, 10_100);
+    let p = l.schedule(10_100, None, None);
+    assert_eq!(p.grants, vec![short], "{p:?}");
+    assert_eq!(p.waits[&long].cause, WaitCause::Exclusive);
+    assert!(p.waits.contains_key(&x));
+}
+
+#[test]
+fn a_running_person_s_exclusive_request_still_runs_alone() {
+    let mut l = Ledger::new();
+    l.set_capacity("compile", 3, Kind::Machine);
+    let whole = |l: &mut Ledger, id: u64| {
+        let x = l.submit(
+            Rank::new(true, 0, 0, id, id, false),
+            Needs::exclusive(),
+            "exclusive",
+            0,
+        );
+        l.set_expected(x, Some(60 * MIN));
+        x
+    };
+    let first = whole(&mut l, 1);
+    assert_eq!(l.schedule(0, None, None).grants, vec![first]);
+    // A second one waits behind it, so there is a drain that short work would be done before.
+    let second = whole(&mut l, 2);
+    let short = work(&mut l, 3, &[("compile", 1)], Some(MIN), 100);
+    let unknown = work(&mut l, 4, &[("compile", 1)], None, 100);
+    let p = l.schedule(100, None, None);
+    assert!(p.grants.is_empty(), "{p:?}");
+    for id in [second, short, unknown] {
+        assert!(p.waits.contains_key(&id));
+    }
 }
 
 // ---- a waiting exclusive request must not idle free slots or freeze the queue (s552) ------
@@ -1107,32 +1226,33 @@ fn holders_that_overran_do_not_stop_backfill_for_good() {
 
 #[test]
 fn an_exclusive_request_gives_up_its_freeze_after_its_bound_and_still_goes_first() {
-    // A holder with no estimate: nothing passes before the bound (s385) ...
+    // A holder with no estimate is taken to need 10 min: longer work waits before the bound ...
     let (mut l, x) = draining(None);
-    l.set_exclusive_max_wait(Some(600));
-    let c = work(&mut l, 2, &[("compile", 1)], Some(10), 100);
+    l.set_exclusive_max_wait(Some(20 * MIN));
+    let c = work(&mut l, 2, &[("compile", 1)], Some(15 * MIN), 100);
     let unknown = work(&mut l, 3, &[("compile", 1)], None, 100);
     let p = l.schedule(100, None, None);
     assert!(p.grants.is_empty(), "{p:?}");
     assert_eq!(p.waits[&x].thawed_ms, None);
-    // ... and after it, work with an estimate runs again, and the request says so.
-    let p = l.schedule(650, None, None);
-    assert_eq!(p.grants, vec![c], "{p:?}");
-    assert_eq!(p.waits[&unknown].cause, WaitCause::Exclusive, "no estimate");
+    // ... and after it the holder is taken to need the bound from now, so that work runs and
+    // the request says so.
+    let after = 50 + 20 * MIN;
+    let p = l.schedule(after, None, None);
+    assert_eq!(p.grants, vec![c, unknown], "{p:?}");
     let w = &p.waits[&x];
-    assert_eq!(w.thawed_ms, Some(600));
+    assert_eq!(w.thawed_ms, Some(20 * MIN));
     assert!(
-        explain(w, 650).contains("work runs again until the machine drains"),
+        explain(w, after).contains("work runs again until the machine drains"),
         "{}",
-        explain(w, 650)
+        explain(w, after)
     );
     // Once the holders are done, it goes first, ahead of work that arrived later.
     let held: Vec<u64> = l.snapshot().holders.iter().map(|h| h.id).collect();
     for id in held {
         l.release(id);
     }
-    let late = work(&mut l, 9, &[("compile", 1)], Some(10), 700);
-    let p = l.schedule(700, None, None);
+    let late = work(&mut l, 9, &[("compile", 1)], Some(10), after + 50);
+    let p = l.schedule(after + 50, None, None);
     assert_eq!(p.grants, vec![x], "{p:?}");
     assert!(p.waits.contains_key(&late));
 }

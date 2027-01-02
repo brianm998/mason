@@ -181,8 +181,9 @@ impl Locks {
     }
 
     /// [`Locks::take`] for a holder that the scheduler lets run beside a whole-machine holder:
-    /// it takes its slots and marker, and leaves `machine.lock` to the exclusive holder. Only
-    /// for a grant the scheduler made so; every other take keeps the two apart.
+    /// it takes its slots and marker, and leaves `machine.lock` to the exclusive holder. When
+    /// that holder has every slot of a class, this one takes a spare slot above the limit
+    /// (#5045). Only for a grant the scheduler made so; every other take keeps the two apart.
     pub fn take_beside(
         &self,
         lease: u64,
@@ -215,7 +216,13 @@ impl Locks {
         for (class, n) in &want.classes {
             let cap = capacity.get(class).copied().unwrap_or(0);
             let mut got = 0;
-            for i in 0..cap {
+            // Beside the whole-machine holder there are `n` spare slots above the limit.
+            let last = if machine_lock {
+                cap
+            } else {
+                cap.saturating_add(*n)
+            };
+            for i in 0..last {
                 if got == *n {
                     break;
                 }
@@ -504,6 +511,12 @@ mod tests {
         assert!(l.slots("compile", 2)[0].is_some() && l.alive(2));
         drop(e);
         drop(beside);
+        // A holder of the machine and every compile slot still leaves room beside it.
+        let all = l
+            .take(3, "#3", 0, &want(&[("compile", 2)], true), &cap)
+            .unwrap();
+        assert!(l.take_beside(4, "#4", 0, &one, &cap).is_ok());
+        drop(all);
         assert!(l.take(3, "#3", 0, &want(&[], true), &cap).is_ok());
     }
 

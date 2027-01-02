@@ -135,10 +135,52 @@ pub struct Holder {
     pub landing: bool,
 }
 
+/// How long work or a holder with neither an estimate nor a measured time is assumed to hold
+/// what it has, when a waiting exclusive request asks what may still run (#5045). Assuming
+/// "forever" stopped every other project for as long as the request waited. It is the default
+/// `exclusive_max_wait_s`, so a guess delays the request by no more than its freeze already may.
+pub const UNKNOWN_EXPECTED_MS: u64 = 600_000;
+
+/// The last few measured hold times of each set of needs, by (exclusive, amounts).
+pub type History = BTreeMap<(bool, BTreeMap<String, u32>), Vec<u64>>;
+
+/// The longest of the measured holds of `n`: a guess that work "ends before" had better be long.
+pub(crate) fn measured(history: &History, n: &Needs) -> Option<u64> {
+    let times = history.get(&(n.exclusive, n.amounts.clone()))?;
+    times.iter().max().copied()
+}
+
+/// How long a request is taken to hold what it asks for, against a machine drain.
+#[derive(Clone, Copy)]
+struct Span {
+    ms: u64,
+    /// The caller's own estimate. Without one the time is a guess, and a guess must end
+    /// strictly before the drain: two guesses made in the same instant do not pass each other.
+    estimated: bool,
+}
+
+impl Span {
+    fn of(history: &History, n: &Needs, expected_ms: Option<u64>) -> Span {
+        Span {
+            ms: expected_ms
+                .or_else(|| measured(history, n))
+                .unwrap_or(UNKNOWN_EXPECTED_MS),
+            estimated: expected_ms.is_some(),
+        }
+    }
+
+    fn ends_by(self, now: u64, end: u64) -> bool {
+        let done = now.saturating_add(self.ms);
+        done < end || (self.estimated && done == end)
+    }
+}
+
 /// What the plan is made against.
 pub struct World<'a> {
     /// Becomes the `since` of whatever is granted in this plan.
     pub now: u64,
+    /// Measured hold times, for work and holders that come with no estimate (#5045).
+    pub history: &'a History,
     pub capacity: &'a BTreeMap<String, Capacity>,
     pub holders: &'a [Holder],
     /// Measured by the caller. With a floor, starting beside other work needs
@@ -417,13 +459,18 @@ fn uses_machine(capacity: &BTreeMap<String, Capacity>, n: &Needs) -> bool {
 #[derive(Default)]
 struct Blocked {
     reserved: BTreeMap<String, u32>,
+    /// The part of `reserved` set aside by requests that cannot start before the machine has
+    /// drained: the exclusive ones, and those that wait behind one for the drain. Work that is
+    /// done by then delays none of them, so it is not held by it (#5045).
+    after_drain: BTreeMap<String, u32>,
     /// An exclusive request waits: no machine-class job may pass it.
     machine_all: bool,
     /// Some machine-class request waits: an exclusive one may not pass it.
     machine_any: bool,
     /// When the first waiting exclusive request can start at the earliest: the latest
-    /// expected end of the machine-class holders when it began to wait (s385). Work sure to be
-    /// done by then may pass it, since it delays nothing. `None`: unknown, nothing passes.
+    /// expected end of the machine-class holders when it began to wait (s385), with an assumed
+    /// time for those without one (#5045). Work expected to be done by then may pass it.
+    /// `None`: no exclusive request waits.
     /// A holder that has run past its expected end counts as ending one more expected run from
     /// now, so the end never falls into the past and stops all backfill (s552).
     drain_end: Option<u64>,
@@ -445,6 +492,8 @@ impl Blocked {
         now: u64,
         thawed: Option<u64>,
         drains_compile: bool,
+        history: &History,
+        span: Span,
     ) {
         let short: Vec<&String> = n
             .amounts
@@ -467,15 +516,21 @@ impl Blocked {
             }
             if short.is_empty() || first || short.contains(&r) {
                 *self.reserved.entry(r.clone()).or_insert(0) += a;
+                let behind_drain = self.machine_all
+                    && uses_machine(capacity, n)
+                    && !self.done_before_drain(n, now, span);
+                if n.exclusive || behind_drain {
+                    *self.after_drain.entry(r.clone()).or_insert(0) += a;
+                }
             }
         }
         if n.exclusive && !self.machine_all {
             self.machine_all = true;
-            self.drain_end = drain_end(capacity, holders, now, thawed, false);
+            self.drain_end = drain_end(capacity, holders, now, thawed, Some(history));
         }
         if drains_compile && !self.compile_drain {
             self.compile_drain = true;
-            self.compile_drain_end = drain_end(capacity, holders, now, thawed, true);
+            self.compile_drain_end = drain_end(capacity, holders, now, thawed, None);
         }
         if uses_machine(capacity, n) {
             self.machine_any = true;
@@ -490,14 +545,18 @@ impl Blocked {
         n: &Needs,
         now: u64,
         expected_ms: Option<u64>,
+        span: Span,
         drains_compile: bool,
     ) -> bool {
-        let done_in_time = matches!(
-            (self.drain_end, expected_ms),
-            (Some(end), Some(e)) if !n.exclusive && now.saturating_add(e) <= end
-        );
+        let done_in_time = self.done_before_drain(n, now, span);
         (self.machine_all && !n.exclusive && uses_machine(capacity, n) && !done_in_time)
             || self.held_by_compile_drain(n, now, expected_ms, drains_compile)
+    }
+
+    /// Backfill (s385): work that will be done before the machine has drained for the
+    /// waiting exclusive request delays nothing, so it may run in the meantime.
+    fn done_before_drain(&self, n: &Needs, now: u64, span: Span) -> bool {
+        !n.exclusive && self.drain_end.is_some_and(|end| span.ends_by(now, end))
     }
 
     /// A waiting converted request holds `n` back: it needs `compile` and cannot be done
@@ -530,11 +589,22 @@ impl Blocked {
         n: &Needs,
         now: u64,
         expected_ms: Option<u64>,
+        span: Span,
         drains_compile: bool,
         beside: bool,
     ) -> Option<Touch> {
+        let done_in_time = self.done_before_drain(n, now, span);
         let short = n.amounts.iter().find(|(r, a)| {
-            let reserved = self.reserved.get(*r).copied().unwrap_or(0);
+            // A build beside the whole-machine run takes what no earlier waiter can: none of
+            // them may start beside it.
+            if beside && kind_of(capacity, r) == Some(Kind::Machine) {
+                return false;
+            }
+            let mut reserved = self.reserved.get(*r).copied().unwrap_or(0);
+            if done_in_time {
+                let after = self.after_drain.get(*r).copied().unwrap_or(0);
+                reserved = reserved.saturating_sub(after);
+            }
             if reserved == 0 {
                 return false;
             }
@@ -545,12 +615,6 @@ impl Blocked {
         if let Some((r, _)) = short {
             return Some(Touch::Name(r.clone()));
         }
-        // Backfill (s385): work that will be done before the machine has drained for the
-        // waiting exclusive request delays nothing, so it may run in the meantime.
-        let done_in_time = matches!(
-            (self.drain_end, expected_ms),
-            (Some(end), Some(e)) if !n.exclusive && now.saturating_add(e) <= end
-        );
         if (self.machine_all && uses_machine(capacity, n) && !done_in_time && !beside)
             || (n.exclusive && self.machine_any)
         {
@@ -563,40 +627,47 @@ impl Blocked {
     }
 }
 
-/// When the machine-class holders are expected to be done, the latest of them: `None` when
-/// any of them has no estimate, since then the drain's end is unknown (s385).
+/// When the holders are expected to be done, the latest of them (s385).
+///
+/// With `history`, the machine's drain: every machine-class holder counts, and one with no
+/// estimate is taken to hold as long as its needs were measured to, or [`UNKNOWN_EXPECTED_MS`]
+/// (#5045). Without, the `compile` drain of a converted request: `compile` holders only, and
+/// `None` when any of them has no estimate.
 ///
 /// A holder past its expected end is not done "in the past": it is taken to need one more
 /// expected run from `now` (s552). Before that, `drain_end` slid behind `now` once the holders
 /// overran, which is the usual case for test runs of 20 to 90 min, and nothing could ever pass
-/// the waiting exclusive request again. With `unknown_ms` (the request has given up its
-/// freeze), a holder with no estimate is taken to end that long from `now`.
+/// the waiting exclusive request again. With `thawed` (the request has given up its freeze), a
+/// holder with no estimate is taken to end at least that long from `now`.
 fn drain_end(
     capacity: &BTreeMap<String, Capacity>,
     holders: &[Holder],
     now: u64,
-    unknown_ms: Option<u64>,
-    compile_only: bool,
+    thawed: Option<u64>,
+    history: Option<&History>,
 ) -> Option<u64> {
     let mut end = 0u64;
-    let counts = |h: &Holder| {
-        if compile_only {
-            h.needs.amounts.contains_key(COMPILE)
+    let counts = |h: &Holder| match history {
+        Some(_) => uses_machine(capacity, &h.needs),
+        None => h.needs.amounts.contains_key(COMPILE),
+    };
+    let due = |since: u64, e: u64| {
+        let due = since.saturating_add(e);
+        if due < now {
+            now.saturating_add(e)
         } else {
-            uses_machine(capacity, &h.needs)
+            due
         }
     };
     for h in holders.iter().filter(|h| counts(h)) {
-        let e = match h.expected_ms {
-            Some(e) => {
-                let due = h.since.saturating_add(e);
-                if due < now {
-                    now.saturating_add(e)
-                } else {
-                    due
-                }
+        let bounded = thawed.map(|m| now.saturating_add(m));
+        let e = match (h.expected_ms, history) {
+            (Some(e), _) => due(h.since, e),
+            (None, Some(history)) => {
+                let guess = Span::of(history, &h.needs, None).ms;
+                due(h.since, guess).max(bounded.unwrap_or(0))
             }
-            None => now.saturating_add(unknown_ms?),
+            (None, None) => bounded?,
         };
         end = end.max(e);
     }
@@ -911,6 +982,11 @@ fn fit(capacity: &BTreeMap<String, Capacity>, usage: &Usage, n: &Needs, beside: 
         }
     }
     for (r, a) in &n.amounts {
+        // Beside the whole-machine run nothing else of this machine is held (`runs_beside`), so
+        // what is in use is that run's, which does not keep the landing build out (#5045).
+        if beside && capacity[r].kind == Kind::Machine {
+            continue;
+        }
         let used = usage.used.get(r).copied().unwrap_or(0);
         if used + a > capacity[r].units {
             return Fit::Full(WaitCause::Full {
@@ -1007,12 +1083,14 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
         };
         let compiles = needs.amounts.contains_key(COMPILE);
         let beside = runs_beside(world, &holders, r, &needs);
+        let span = Span::of(world.history, &needs, r.expected_ms);
         let touch = blocked.touches(
             capacity,
             &usage,
             &needs,
             world.now,
             r.expected_ms,
+            span,
             r.drains_compile,
             beside,
         );
@@ -1218,6 +1296,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                         &r.needs,
                         world.now,
                         r.expected_ms,
+                        span,
                         r.drains_compile,
                     );
                 let mut wait = build_wait(
@@ -1228,6 +1307,9 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     touched,
                     by_exclusive,
                 );
+                if by_exclusive && blocked.machine_all {
+                    wait.drains_at = blocked.drain_end;
+                }
                 // An exclusive request past its bound gives up the freeze and says so.
                 let thaw = match world.exclusive_max_wait {
                     Some(m)
@@ -1293,6 +1375,8 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                         world.now,
                         thaw,
                         r.drains_compile,
+                        world.history,
+                        span,
                     );
                     ahead.push((r, cause));
                 }
@@ -1439,6 +1523,7 @@ fn build_wait(
         reserve_again_ms: None,
         passed_by: 0,
         aged: None,
+        drains_at: None,
     }
 }
 
@@ -1538,6 +1623,22 @@ mod tests {
         assert!(l.is_waiting(s) && l.is_waiting(w) && l.is_waiting(b2));
         l.release(b1);
         assert_eq!(l.schedule(6 * MIN, None, None).grants, vec![b2]);
+    }
+
+    #[test]
+    fn an_exclusive_holder_of_every_compile_unit_lets_the_landing_build_in() {
+        let mut l = ledger();
+        let mut whole = Needs::of(&[(COMPILE, 4)]);
+        whole.exclusive = true;
+        let e = ask(&mut l, person(), whole, 0);
+        assert_eq!(l.schedule(0, None, None).grants, vec![e]);
+        // A person's build waiting ahead cannot start beside the run, so it holds nothing back.
+        let p = ask(&mut l, person(), build(), 0);
+        let b = ask(&mut l, landing(), build(), 0);
+        let w = ask(&mut l, work(), build(), 0);
+        assert!(l.schedule(5 * MIN - 1, None, None).grants.is_empty());
+        assert_eq!(l.schedule(5 * MIN, None, None).grants, vec![b]);
+        assert!(l.is_waiting(p) && l.is_waiting(w));
     }
 
     #[test]
