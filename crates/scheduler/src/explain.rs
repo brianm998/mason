@@ -128,6 +128,9 @@ pub struct Wait {
     pub runs_ahead: [u32; 4],
     /// Aging moved this request up: (tracker priority, effective priority, the step in ms).
     pub aged: Option<(u8, u8, u64)>,
+    /// Held back by a waiting exclusive request: when the machine is expected to have drained
+    /// for it (ms). Work done by then starts before it (#5045).
+    pub drains_at: Option<u64>,
 }
 
 pub fn ordinal(n: usize) -> String {
@@ -392,6 +395,16 @@ pub fn explain(w: &Wait, now_ms: u64) -> String {
             "; {what} waited {}: work runs again until {scope} drains",
             since(ms, 0)
         ));
+    }
+    if let Some(at) = w.drains_at {
+        if at > now_ms {
+            text.push_str(&format!(
+                "; starts before it if done within {} (when the machine should be drained), else after it has run",
+                since(at, now_ms)
+            ));
+        } else {
+            text.push_str("; starts after it has run");
+        }
     }
     if let Some(ms) = w.reserve_lapsed_ms {
         text.push_str(&format!(
@@ -770,6 +783,7 @@ mod tests {
             pool: None,
             runs_ahead: [0; 4],
             aged: None,
+            drains_at: None,
         };
         // (wait, the code, a fragment the sentence must have)
         let cases = [
@@ -943,7 +957,20 @@ mod tests {
             pool: None,
             runs_ahead: [0; 4],
             aged: None,
+            drains_at: None,
         }
+    }
+
+    #[test]
+    fn exclusive_wait_says_when_it_lets_work_through() {
+        let mut w = wait(vec![], "#91");
+        w.drains_at = Some(660_000);
+        let text = explain(&w, 60_000);
+        assert!(
+            text.contains("starts before it if done within 10 min"),
+            "{text}"
+        );
+        assert!(explain(&w, 660_000).ends_with("; starts after it has run"));
     }
 
     #[test]
@@ -1011,6 +1038,7 @@ mod tests {
             pool: None,
             runs_ahead: [0; 4],
             aged: None,
+            drains_at: None,
         };
         let s = explain(&w, 30_000);
         assert_eq!(

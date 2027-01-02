@@ -392,6 +392,7 @@ mod tests {
             pool: None,
             runs_ahead: [0; 4],
             aged: None,
+            drains_at: None,
         }
     }
 

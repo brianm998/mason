@@ -456,11 +456,20 @@ pub struct Cost {
     pub ledger_reruns: u32,
     /// An exclusive request is running.
     pub exclusive: bool,
+    /// Runs of `suites` schedules that hold their slots and are on their suites.
+    pub scheduled_suites: u32,
+    /// How long the longest of them is expected to go on, from how long its schedule's last run
+    /// took; `None`: unknown, or it has run longer than that already.
+    pub scheduled_left_ms: Option<u64>,
 }
 
 impl Cost {
     pub fn total(&self) -> u32 {
-        self.checks_no_replay + self.test_steps + self.batches + self.ledger_reruns
+        self.checks_no_replay
+            + self.test_steps
+            + self.batches
+            + self.ledger_reruns
+            + self.scheduled_suites
     }
 
     /// "3 checks would start over, 1 test step is mid-suite".
@@ -492,6 +501,19 @@ impl Cost {
             v.push(format!(
                 "{} running",
                 pl(self.ledger_reruns, "ledger re-run is", "ledger re-runs are")
+            ));
+        }
+        if self.scheduled_suites > 0 {
+            let left = self.scheduled_left_ms.map_or_else(String::new, |ms| {
+                format!(" (about {} min left)", ms.div_ceil(60_000))
+            });
+            v.push(format!(
+                "{} running{left}",
+                pl(
+                    self.scheduled_suites,
+                    "scheduled test run is",
+                    "scheduled test runs are"
+                )
             ));
         }
         v.join(", ")
@@ -611,7 +633,12 @@ fn gap_wait(cfg: &AutoCfg, i: &DecideInput) -> Option<Verdict> {
     }
     // Right after a takeover nothing has resumed yet, so a zero cost proves nothing.
     let settled = i.now_ms >= last.saturating_add(cfg.settle_s.saturating_mul(1000));
-    if settled && i.cost.total() == 0 && !i.cost.exclusive {
+    // An urgent update never waits for a scheduled run: the schedule runs it again.
+    let mut cut = i.cost.total();
+    if i.priority == Priority::Urgent {
+        cut -= i.cost.scheduled_suites;
+    }
+    if settled && cut == 0 && !i.cost.exclusive {
         return None;
     }
     let ago_min = i.now_ms.saturating_sub(last) / 60_000;
@@ -774,9 +801,61 @@ pub fn test_step_started() -> Guard {
     IN_FLIGHT.test_step()
 }
 
+/// A run of a `suites` schedule that is on its suites in this process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledRun {
+    pub project: String,
+    pub schedule: String,
+    /// The commit it runs on.
+    pub commit: String,
+    /// When it took its slots in this daemon.
+    pub since_ms: u64,
+    /// When it is expected to end.
+    pub ends_ms: Option<u64>,
+}
+
+/// Keyed by the daemon, as [`LEDGER_RERUNS`] is: one process can hold several in tests.
+static SCHEDULED: Mutex<BTreeMap<(usize, u64), ScheduledRun>> = Mutex::new(BTreeMap::new());
+static SCHEDULED_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds a [`ScheduledRun`] on record until it drops.
+#[derive(Debug)]
+pub struct ScheduledGuard((usize, u64));
+
+impl Drop for ScheduledGuard {
+    fn drop(&mut self) {
+        lock(&SCHEDULED).remove(&self.0);
+    }
+}
+
+pub fn scheduled_run_started(d: &Daemon, run: ScheduledRun) -> ScheduledGuard {
+    let key = (
+        d as *const Daemon as usize,
+        SCHEDULED_SEQ.fetch_add(1, Ordering::SeqCst) as u64,
+    );
+    lock(&SCHEDULED).insert(key, run);
+    ScheduledGuard(key)
+}
+
+/// The scheduled runs on their suites now.
+pub fn scheduled_runs(d: &Daemon) -> Vec<ScheduledRun> {
+    let daemon = d as *const Daemon as usize;
+    lock(&SCHEDULED)
+        .range((daemon, 0)..=(daemon, u64::MAX))
+        .map(|(_, r)| r.clone())
+        .collect()
+}
+
 /// The cost of a takeover now.
 pub fn cost_now(d: &Daemon) -> Cost {
+    let scheduled = scheduled_runs(d);
+    let now = now_ms();
     Cost {
+        scheduled_suites: scheduled.len() as u32,
+        scheduled_left_ms: scheduled
+            .iter()
+            .filter_map(|r| r.ends_ms?.checked_sub(now))
+            .max(),
         checks_no_replay: IN_FLIGHT.checks_no_replay.load(Ordering::SeqCst) as u32,
         test_steps: IN_FLIGHT.test_steps.load(Ordering::SeqCst) as u32,
         batches: d.landing.busy_projects().len() as u32,
@@ -1545,7 +1624,7 @@ fn run_planned(d: &Arc<Daemon>, cur: Pending) {
     std::thread::sleep(std::time::Duration::from_millis(500));
     let cap = update::drain_cap(d);
     lock(&d.update_plan).draining = Some((target.clone(), now_ms() + cap.as_secs() * 1000));
-    update::drain_within(d, cap);
+    update::drain_planned(d, cap, cur.priority == Priority::Urgent);
     // Only returns if the new runtime could not be started.
     update::take_over(d, &target);
     d.landing.set_draining(false);
@@ -2099,6 +2178,7 @@ mod tests {
             batches: 1,
             ledger_reruns: 0,
             exclusive: false,
+            ..Default::default()
         };
         assert_eq!(
             decide(&c, &input(Priority::Urgent, cost.clone())),
@@ -2128,6 +2208,63 @@ mod tests {
             ..noon
         };
         assert!(matches!(decide(&c, &quiet), Verdict::Go(_)));
+        // A running scheduled suite: a quiet machine is not enough, and inside the gap a
+        // takeover does not go on a zero cost, in the window or out of it.
+        let nightly = DecideInput {
+            cost: scheduled(),
+            ..quiet
+        };
+        assert!(matches!(decide(&c, &nightly), Verdict::Wait { .. }));
+        for minute in [12 * 60, 2 * 60] {
+            let i = DecideInput {
+                minute,
+                ..gap_input(Priority::OffPeak, scheduled(), 30)
+            };
+            assert!(matches!(decide(&c, &i), Verdict::Wait { .. }), "{minute}");
+        }
+    }
+
+    fn scheduled() -> Cost {
+        Cost {
+            scheduled_suites: 1,
+            scheduled_left_ms: Some(40 * 60_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_running_scheduled_suite_is_a_cost_and_a_normal_update_waits_for_it() {
+        let c = AutoCfg::default();
+        assert_eq!(scheduled().total(), 1);
+        // Inside the gap and settled, where a zero cost would go.
+        let busy = gap_input(Priority::Normal, scheduled(), 30);
+        match decide(&c, &busy) {
+            Verdict::Wait { for_what, .. } => assert!(for_what.starts_with("the gap:")),
+            v => panic!("{v:?}"),
+        }
+        // Past the gap it waits as it does for a test step.
+        match decide(&c, &input(Priority::Normal, scheduled())) {
+            Verdict::Wait { for_what, .. } => assert_eq!(
+                for_what,
+                "1 scheduled test run is running (about 40 min left)"
+            ),
+            v => panic!("{v:?}"),
+        }
+        assert!(matches!(
+            decide(&c, &gap_input(Priority::Normal, Cost::default(), 30)),
+            Verdict::Go(_)
+        ));
+    }
+
+    #[test]
+    fn an_urgent_update_does_not_wait_for_a_scheduled_suite() {
+        let c = AutoCfg::default();
+        for i in [
+            input(Priority::Urgent, scheduled()),
+            gap_input(Priority::Urgent, scheduled(), 30),
+        ] {
+            assert_eq!(decide(&c, &i), Verdict::Go("urgent".into()));
+        }
     }
 
     fn gap_input(priority: Priority, cost: Cost, since_last_min: u64) -> DecideInput {

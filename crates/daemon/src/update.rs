@@ -3393,6 +3393,44 @@ fn blocking_check_lines(d: &Daemon, since_ms: u64) -> Vec<String> {
         .collect()
 }
 
+/// The scheduled suites runs a takeover begun at `since_ms` waits for: on their suites by then,
+/// and not ones the new daemon goes on with. Only a nightly whose run survives is gone on with
+/// (`ci_schedule::suites_as`); a run of another trigger is not started again.
+fn blocking_scheduled_lines(d: &Daemon, since_ms: u64) -> Vec<String> {
+    let now = now_ms();
+    crate::update_plan::scheduled_runs(d)
+        .into_iter()
+        .filter(|r| r.since_ms <= since_ms)
+        .filter(|r| {
+            let rows = d
+                .store
+                .full_tests(&r.project, &r.schedule)
+                .unwrap_or_default();
+            !(crate::ci_schedule::lost_nightly(&rows)
+                && rows.first().is_some_and(|row| row.commit == r.commit)
+                && crate::suites::full_run_survives(d, &r.project, &r.commit))
+        })
+        .map(|r| {
+            format!(
+                "{} scheduled suites `{}` ({} min)",
+                r.project,
+                r.schedule,
+                now.saturating_sub(r.since_ms) / 60_000
+            )
+        })
+        .collect()
+}
+
+/// [`blocking_check_lines`], and for an update that is not urgent the scheduled runs too: an
+/// urgent one goes, and the schedule runs again.
+fn blocking_work(d: &Daemon, since_ms: u64, urgent: bool) -> Vec<String> {
+    let mut lines = blocking_check_lines(d, since_ms);
+    if !urgent {
+        lines.extend(blocking_scheduled_lines(d, since_ms));
+    }
+    lines
+}
+
 /// The running landing batches, as `<project> #<batch> (<phase>)`.
 pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
     live_batches(d).iter().map(|b| batch_line(d, b)).collect()
@@ -3561,13 +3599,23 @@ pub fn drain_cap(d: &Daemon) -> Duration {
 
 /// [`drain`] with the cap given (zero: do not wait at all).
 pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
-    drain_loop(d, cap, None);
+    drain_loop(d, cap, None, false);
+}
+
+/// [`drain_within`] for a planned update, which says whether it is urgent.
+pub fn drain_planned(d: &Arc<Daemon>, cap: Duration, urgent: bool) {
+    drain_loop(d, cap, None, urgent);
 }
 
 /// A built update `holding` waits for the landing batches; a newer request offered meanwhile
 /// ([`accept_replacement`]) is built beside the wait, and when it passes it is the update that
 /// takes over. Returns the commit to take over to: the replacement's, else `holding`.
-fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<String> {
+fn drain_loop(
+    d: &Arc<Daemon>,
+    cap: Duration,
+    held: Option<&str>,
+    mut urgent: bool,
+) -> Option<String> {
     let mut cur: Option<String> = held.map(String::from);
     type Building = std::thread::JoinHandle<Result<String, String>>;
     let mut building: Option<Building> = None;
@@ -3652,6 +3700,8 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
                 if let Some(req) = next {
+                    // An urgent replacement does not wait for what only a normal one does.
+                    urgent |= req.urgent;
                     let d2 = d.clone();
                     let h = cur.clone().unwrap_or_default();
                     building = std::thread::Builder::new()
@@ -3672,7 +3722,7 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                 ));
             window_at = Some(Instant::now());
         }
-        let checks = blocking_check_lines(d, since_ms);
+        let checks = blocking_work(d, since_ms, urgent);
         let blocking = blocking_batches(d, since_ms);
         if blocking.is_empty() && checks.is_empty() {
             if building.is_some() {
@@ -3776,7 +3826,7 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                     d.update_status
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .wait = Some(wait_info(d, &deadline_label, since_ms));
+                        .wait = Some(wait_info(d, &deadline_label, since_ms, urgent));
                     say(d, "waiting for landing", &text);
                 }
                 d.landing.wait_idle_once(Duration::from_secs(1));
@@ -3808,7 +3858,7 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
             d.update_status
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .wait = Some(wait_info(d, &deadline_label, since_ms));
+                .wait = Some(wait_info(d, &deadline_label, since_ms, urgent));
             say(d, "waiting for landing", &text);
             said = text;
         }
@@ -3913,7 +3963,7 @@ pub fn accept_replacement(d: &Daemon, req: Request) -> Result<String, String> {
 }
 
 /// The unfinished batches with their tasks and windows.
-fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
+fn wait_info(d: &Daemon, deadline: &str, since_ms: u64, urgent: bool) -> Wait {
     let batches = blocking_batches(d, since_ms)
         .into_iter()
         .map(|b| WaitBatch {
@@ -3933,7 +3983,7 @@ fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
         .collect();
     Wait {
         batches,
-        checks: blocking_check_lines(d, since_ms),
+        checks: blocking_work(d, since_ms, urgent),
         deadline: deadline.into(),
         since_ms,
     }
@@ -4004,7 +4054,7 @@ pub fn drain_for(d: &Arc<Daemon>, sha: &str, cap: Duration) -> String {
         st.holding = Some(sha.to_string());
         st.replacing = false;
     }
-    drain_loop(d, cap, Some(sha)).unwrap_or_else(|| sha.to_string())
+    drain_loop(d, cap, Some(sha), false).unwrap_or_else(|| sha.to_string())
 }
 
 /// [`take_over`] after waiting for the running landing batches (unless `now`). Only returns
