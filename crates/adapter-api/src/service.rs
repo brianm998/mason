@@ -730,6 +730,18 @@ pub trait BuildSystemAdapter: Send + Sync {
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
         Ok((self.status(run)?, vec![]))
     }
+    /// `status_detail` of the runs `verdict` judges: those started on `git_ref` after `floor`.
+    /// On a ref MASON pushed for the run, another ref's run of the same commit is no part of the
+    /// answer, and a system that cancels on an early red must not cancel across refs. The
+    /// default is `status_detail`, for systems whose run id is one run's own.
+    fn status_detail_on(
+        &self,
+        run: &str,
+        _git_ref: &str,
+        _floor: u64,
+    ) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
+        self.status_detail(run)
+    }
     /// How the named `jobs` of a run are doing, for a re-run of the jobs a landing batch's CI
     /// found red (decision 1329). `git_ref` is the branch the run was started on. The default
     /// reads the whole run's verdict: a system that cannot tell jobs apart is red for the jobs
@@ -859,6 +871,10 @@ pub trait BuildSystemAdapter: Send + Sync {
     /// Job counts per workflow, for display. Systems that cannot say answer empty.
     fn progress(&self, _run: &str) -> Result<CiProgress, ApiError> {
         Ok(CiProgress::default())
+    }
+    /// `progress` of the runs `status_detail_on` reads. The default is `progress`.
+    fn progress_on(&self, run: &str, _git_ref: &str, _floor: u64) -> Result<CiProgress, ApiError> {
+        self.progress(run)
     }
     /// Cancel the unfinished runs of `run` (the id `trigger` gave) on `git_ref`, which MASON
     /// stops waiting on without a verdict. An empty `run` means every run on `git_ref`.

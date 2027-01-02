@@ -55,6 +55,10 @@
 //!   they stand (a run's `head_branch` of `@ci` becomes the `mason/ci/**` branch of the bare
 //!   repository in `origin-path` that points at SHA), so a test edits the file to let a workflow
 //!   show up or finish. Their jobs are `jobs-N.json`; a job's `workflow_id`/`path` come from the run.
+//!   `POST .../actions/runs/N/cancel` of one of them ends it: the run and every job of it with
+//!   no conclusion become `cancelled`. While `jobs-N-next.json` exists, the next read of run N's
+//!   jobs is answered from `jobs-N.json` and then the file takes its place (a job that ends
+//!   between two reads).
 //!
 //! - `runs-floor-fault`: `drop:N` (or `drop:*`) closes the connection without an answer for the
 //!   next N reads of a ref's runs (`GET .../actions/runs?branch=B`), so curl says "Empty reply
@@ -141,6 +145,30 @@ fn artifact_for(dir: &Path, n: &str) -> Option<Vec<u8>> {
         "run-artifact.zip"
     };
     std::fs::read(dir.join(file)).ok()
+}
+
+/// End run `n` of `ci-runs.json`, if it is there, as a cancel does on GitHub.
+fn cancel_listed(dir: &Path, n: &str) {
+    let path = dir.join("ci-runs.json");
+    let mut runs = read_json(&path, json!([]));
+    let Some(run) = runs
+        .as_array_mut()
+        .and_then(|a| a.iter_mut().find(|r| r["id"].as_u64() == n.parse().ok()))
+    else {
+        return;
+    };
+    run["status"] = json!("completed");
+    run["conclusion"] = json!("cancelled");
+    let _ = std::fs::write(&path, runs.to_string());
+    let path = dir.join(format!("jobs-{n}.json"));
+    let mut jobs = read_json(&path, json!([]));
+    for j in jobs.as_array_mut().into_iter().flatten() {
+        if j["conclusion"].is_null() {
+            j["status"] = json!("completed");
+            j["conclusion"] = json!("cancelled");
+        }
+    }
+    let _ = std::fs::write(&path, jobs.to_string());
 }
 
 /// Is the run on `branch` held in progress by `run-running` (its text is part of the branch)?
@@ -581,6 +609,7 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
         }
         ("POST", ["repos", _, _, "actions", "runs", n, "cancel"]) => {
             append(&dir.join("cancel.log"), n);
+            cancel_listed(dir, n);
             reply(&mut out, "202 Accepted", &[], "{}");
         }
         ("GET", ["repos", _, _, "actions", "runs"]) => {
@@ -686,6 +715,10 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
                             "started_at": "2026-11-20T10:00:06Z"}])
                 };
             }
+            let _ = std::fs::rename(
+                dir.join(format!("jobs-{n}-next.json")),
+                dir.join(format!("jobs-{n}.json")),
+            );
             let c = jobs.as_array().map_or(0, Vec::len);
             reply(
                 &mut out,

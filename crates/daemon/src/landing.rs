@@ -20162,9 +20162,15 @@ impl Runner {
                 let (state, detail) = match &focus {
                     None => match verdict.expect("read above") {
                         CiVerdict::State(CiState::Pending) => {
-                            // The jobs by state are for the display and the stall watch only.
-                            let detail = ci.status_detail(&run).map(|d| d.1).unwrap_or_default();
-                            (CiState::Pending, detail)
+                            // The jobs by state are for the display and the stall watch. A red
+                            // here (a job failed since the verdict's read) has already had the
+                            // run cancelled, so it is the verdict: read again, the cancelled
+                            // run would look like the runner's doing.
+                            match ci.status_detail_on(&run, &name, floor) {
+                                Ok((red @ CiState::Red { .. }, _)) => (red, vec![]),
+                                Ok((_, detail)) => (CiState::Pending, detail),
+                                Err(_) => (CiState::Pending, vec![]),
+                            }
                         }
                         CiVerdict::State(done) => (done, vec![]),
                         CiVerdict::NotVerified(why) => {
@@ -20216,7 +20222,7 @@ impl Runner {
                         self.ci_jobs(&name, &detail);
                         // For the landing view only; a failed read changes nothing.
                         let mut url = String::new();
-                        if let Ok(p) = ci.progress(&run) {
+                        if let Ok(p) = ci.progress_on(&run, &name, floor) {
                             self.d.landing.ci.update(batch, &p);
                             url = p
                                 .workflows

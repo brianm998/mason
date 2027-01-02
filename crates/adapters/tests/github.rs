@@ -930,6 +930,106 @@ fn running_and_passed_jobs_leave_a_run_pending() {
     assert_eq!(cancels(&g), 0);
 }
 
+// ---- a run of our own is judged by its ref, not by its commit ----------------------------------
+
+/// Two runs of `sha1`: run 4 on `other` (as `old_status`, with `old_job`) and run 5, still
+/// going, on `mason/ci/star-b1-2`.
+fn two_refs(other: &str, old_status: &str, old_job: &str, new_job: Option<&str>) -> Gh {
+    use serde_json::json;
+    let old_over = (old_status == "completed").then_some("success");
+    let list = ok(json!({"workflow_runs": [
+        {"id": 5, "name": "ci", "status": "in_progress", "conclusion": null,
+         "head_branch": "mason/ci/star-b1-2", "event": "workflow_dispatch"},
+        {"id": 4, "name": "ci", "status": old_status, "conclusion": old_over,
+         "head_branch": other, "event": "push"}]}));
+    let jobs = |c: Option<&str>| {
+        ok(json!({"jobs": [
+            {"id": 51, "name": "linux", "status": if c.is_some() { "completed" } else { "in_progress" },
+             "conclusion": c, "steps": [{"name": "t", "conclusion": c}]}]}))
+    };
+    let mut script = vec![json!({"method": "GET", "url": "/commits/sha1/status",
+        "response": ok(json!({"state": "success", "statuses": []}))})];
+    // Each answer is used once: enough for the reads a call can make.
+    for _ in 0..3 {
+        script
+            .push(json!({"method": "GET", "url": "/actions/runs?head_sha=sha1", "response": list}));
+        script.push(json!({"method": "GET", "url": "/actions/runs/4/jobs", "response": jobs(Some(old_job))}));
+        script.push(
+            json!({"method": "GET", "url": "/actions/runs/5/jobs", "response": jobs(new_job)}),
+        );
+    }
+    for id in [4, 5] {
+        script.push(
+            json!({"method": "POST", "url": format!("/actions/runs/{id}/cancel"),
+            "response": {"status": 202, "headers": {}, "body": "{}"}}),
+        );
+    }
+    judged_gh(json!(script), false)
+}
+
+fn cancelled(g: &Gh) -> Vec<String> {
+    g.http
+        .requests()
+        .iter()
+        .filter(|r| r.method == "POST" && r.url.ends_with("/cancel"))
+        .filter_map(|r| r.url.split("/actions/runs/").nth(1))
+        .map(|u| u.trim_end_matches("/cancel").to_string())
+        .collect()
+}
+
+#[test]
+fn an_older_red_run_of_the_commit_on_another_ref_neither_reds_nor_cancels_a_rerun() {
+    // An earlier batch attempt's ref, and the base branch's own push run.
+    for other in ["mason/ci/star-b1-1", "develop"] {
+        let g = two_refs(other, "in_progress", "failure", None);
+        let (state, detail) =
+            g.gh.status_detail_on("sha1", "mason/ci/star-b1-2", 0)
+                .unwrap();
+        assert_eq!(state, CiState::Pending, "{other}");
+        assert_eq!(detail.len(), 1, "only the rerun's jobs: {other}");
+        assert_eq!(detail[0].jobs.running_names, ["linux"]);
+        // What was just read stands in, and a fresh read is narrowed the same way.
+        for _ in 0..2 {
+            let p = g.gh.progress_on("sha1", "mason/ci/star-b1-2", 0).unwrap();
+            assert_eq!(p.workflows.len(), 1, "{other}");
+            assert_eq!((p.workflows[0].running, p.workflows[0].failed), (1, 0));
+        }
+        assert!(cancelled(&g).is_empty(), "{other}: {:?}", cancelled(&g));
+    }
+}
+
+#[test]
+fn a_failed_job_on_the_runs_own_ref_is_red_and_cancels_only_that_ref() {
+    let g = two_refs(
+        "mason/ci/star-b1-1",
+        "in_progress",
+        "failure",
+        Some("failure"),
+    );
+    let (state, _) =
+        g.gh.status_detail_on("sha1", "refs/heads/mason/ci/star-b1-2", 0)
+            .unwrap();
+    assert!(matches!(state, CiState::Red { .. }), "{state:?}");
+    assert_eq!(cancelled(&g), ["5"]);
+}
+
+#[test]
+fn an_older_green_run_on_another_ref_does_not_make_a_rerun_green() {
+    let g = two_refs("mason/ci/star-b1-1", "completed", "success", None);
+    let rule = mason_adapter_api::service::CiRule::default();
+    let v =
+        g.gh.verdict("sha1", "mason/ci/star-b1-2", 0, &rule)
+            .unwrap();
+    assert_eq!(
+        v,
+        mason_adapter_api::service::CiVerdict::State(CiState::Pending)
+    );
+    let (state, _) =
+        g.gh.status_detail_on("sha1", "mason/ci/star-b1-2", 0)
+            .unwrap();
+    assert_eq!(state, CiState::Pending);
+}
+
 #[test]
 fn jobs_are_counted_by_where_they_are() {
     use serde_json::json;

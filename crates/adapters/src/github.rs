@@ -127,6 +127,8 @@ pub const ACCOUNT_ISSUES: usize = 100;
 /// What `status_detail` read of a commit's runs while they were unfinished.
 struct ReadRuns {
     sha: String,
+    /// The ref and floor the runs were narrowed to; none for all the commit's runs.
+    on: Option<(String, u64)>,
     at: std::time::Instant,
     runs: Vec<Value>,
     jobs: std::collections::HashMap<u64, Value>,
@@ -544,6 +546,13 @@ fn may_cancel(run: &Value) -> bool {
         .as_str()
         .is_some_and(|b| b.starts_with("mason/ci/") || b.starts_with("mason/run/"))
         && run["event"].as_str() != Some("pull_request")
+}
+
+/// The branch of `git_ref` when MASON pushed it for a run of its own (`mason/ci/**`,
+/// `mason/run/**`): a run there is judged by that ref's runs alone, not by the commit's.
+fn own_branch(git_ref: &str) -> Option<&str> {
+    let b = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+    (b.starts_with("mason/ci/") || b.starts_with("mason/run/")).then_some(b)
 }
 
 /// The summary of a run called red while it was still going.
@@ -1771,7 +1780,7 @@ impl BuildSystemAdapter for GitHub {
     }
 
     fn status(&self, run: &str) -> Result<CiState, ApiError> {
-        self.status_read(run, false).map(|(s, _)| s)
+        self.status_read(run, false, None).map(|(s, _)| s)
     }
 
     /// The runs are found by their commit (`run`), or by the branch when there is none, and
@@ -1974,7 +1983,16 @@ impl BuildSystemAdapter for GitHub {
     /// each, no logs) and told apart by state, one entry per workflow run. A failed read of
     /// the jobs only leaves the detail out; the verdict never depends on it.
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
-        self.status_read(run, true)
+        self.status_read(run, true, None)
+    }
+
+    fn status_detail_on(
+        &self,
+        run: &str,
+        git_ref: &str,
+        floor: u64,
+    ) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
+        self.status_read(run, true, own_branch(git_ref).map(|b| (b, floor)))
     }
 
     /// Every job of the runs `verdict` judges that did not pass. A `skipped` job passes only in
@@ -2244,38 +2262,11 @@ impl BuildSystemAdapter for GitHub {
     /// read: the list of runs and the jobs of each unfinished one, so a poll costs one set of
     /// requests, not two.
     fn progress(&self, run: &str) -> Result<CiProgress, ApiError> {
-        let fresh = self
-            .last_read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .filter(|c| c.sha == run && c.at.elapsed() < READ_STANDS);
-        let (runs, mut known) = match fresh {
-            Some(c) => (c.runs, c.jobs),
-            None => {
-                let v = self.json(Request::get(
-                    &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
-                ))?;
-                let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
-                (self.owned(run, runs), Default::default())
-            }
-        };
-        let mut out = CiProgress::default();
-        for r in &runs {
-            let Some(id) = r["id"].as_u64() else { continue };
-            let jobs = match known.remove(&id) {
-                Some(j) => j,
-                None => self.json(Request::get(&self.url(&format!(
-                    "/actions/runs/{id}/jobs?filter=latest&per_page=100"
-                ))))?,
-            };
-            out.workflows.push(count_jobs(
-                &self.workflow_name(r),
-                r["html_url"].as_str().unwrap_or_default(),
-                jobs["jobs"].as_array().map_or(&[][..], Vec::as_slice),
-            ));
-        }
-        Ok(out)
+        self.progress_read(run, None)
+    }
+
+    fn progress_on(&self, run: &str, git_ref: &str, floor: u64) -> Result<CiProgress, ApiError> {
+        self.progress_read(run, own_branch(git_ref).map(|b| (b, floor)))
     }
 
     fn doctor(&self, repo: &Path) -> Vec<Problem> {
@@ -2311,18 +2302,65 @@ fn held_of(r: &Value, why: String) -> CiHeld {
 }
 
 impl GitHub {
+    /// The commit's runs; with `on`, only those on that ref that count above that floor.
+    fn listed(&self, run: &str, on: Option<(&str, u64)>) -> Result<Vec<Value>, ApiError> {
+        // A narrowed read asks for the longest page: other refs' runs must not push its own off.
+        let per_page = if on.is_some() { 100 } else { 20 };
+        let v = self.json(Request::get(
+            &self.url(&format!("/actions/runs?head_sha={run}&per_page={per_page}")),
+        ))?;
+        let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
+        let mut runs = self.owned(run, runs);
+        if let Some((branch, floor)) = on {
+            runs.retain(|r| {
+                r["head_branch"].as_str() == Some(branch) && self.counts(branch, r, floor)
+            });
+        }
+        Ok(runs)
+    }
+
+    /// `progress`, over the runs `listed` gives.
+    fn progress_read(&self, run: &str, on: Option<(&str, u64)>) -> Result<CiProgress, ApiError> {
+        let fresh = self
+            .last_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|c| {
+                let same = c.on.as_ref().map(|(b, f)| (b.as_str(), *f)) == on;
+                c.sha == run && same && c.at.elapsed() < READ_STANDS
+            });
+        let (runs, mut known) = match fresh {
+            Some(c) => (c.runs, c.jobs),
+            None => (self.listed(run, on)?, Default::default()),
+        };
+        let mut out = CiProgress::default();
+        for r in &runs {
+            let Some(id) = r["id"].as_u64() else { continue };
+            let jobs = match known.remove(&id) {
+                Some(j) => j,
+                None => self.json(Request::get(&self.url(&format!(
+                    "/actions/runs/{id}/jobs?filter=latest&per_page=100"
+                ))))?,
+            };
+            out.workflows.push(count_jobs(
+                &self.workflow_name(r),
+                r["html_url"].as_str().unwrap_or_default(),
+                jobs["jobs"].as_array().map_or(&[][..], Vec::as_slice),
+            ));
+        }
+        Ok(out)
+    }
+
     /// `status_detail`; `finished_jobs` asks for the jobs of runs that are all over too (one
     /// more read per run), which only a display wants.
     fn status_read(
         &self,
         run: &str,
         finished_jobs: bool,
+        on: Option<(&str, u64)>,
     ) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
-        let v = self.json(Request::get(
-            &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
-        ))?;
-        let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
-        let runs = self.owned(run, runs);
+        let runs = self.listed(run, on)?;
         if runs.is_empty() {
             return Ok((CiState::Pending, vec![])); // not started yet
         }
@@ -2347,6 +2385,7 @@ impl GitHub {
             }
             *self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReadRuns {
                 sha: run.to_string(),
+                on: on.map(|(b, f)| (b.to_string(), f)),
                 at: std::time::Instant::now(),
                 runs: runs.clone(),
                 jobs: read.clone(),

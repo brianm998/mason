@@ -139,3 +139,90 @@ fn a_configured_workflow_whose_jobs_all_skipped_is_not_verified_and_raises_the_a
     assert!(!w.on_main("x/one.txt"));
     assert!(w.sent_back(t).is_none(), "no task is blamed for it");
 }
+
+/// A job of a run that has not ended, or has failed after running a step.
+fn job(id: u64, name: &str, conclusion: Option<&str>) -> Value {
+    let status = if conclusion.is_some() {
+        "completed"
+    } else {
+        "in_progress"
+    };
+    json!({"id": id, "name": name, "status": status, "conclusion": conclusion,
+           "steps": [{"name": "test", "conclusion": conclusion}]})
+}
+
+fn going(id: u64, branch: &str) -> Value {
+    let mut r = run(id, "ci.yml");
+    r["head_branch"] = json!(branch);
+    r["status"] = json!("in_progress");
+    r["conclusion"] = Value::Null;
+    r
+}
+
+fn cancel_log(f: &Fake) -> String {
+    std::fs::read_to_string(f.dir.path().join("cancel.log")).unwrap_or_default()
+}
+
+#[test]
+fn an_older_red_run_of_the_commit_on_another_ref_does_not_cancel_the_candidates_run() {
+    let f = Fake::start();
+    let w = world(&f);
+    // The base branch's own run of the commit: a job failed, another still runs.
+    f.put(
+        "jobs-11.json",
+        json!([
+            job(110, "linux", Some("failure")),
+            job(111, "windows", None)
+        ])
+        .to_string(),
+    );
+    f.put("jobs-12.json", json!([job(120, "build", None)]).to_string());
+    f.put(
+        "ci-runs.json",
+        json!([going(12, "@ci"), going(11, "main")]).to_string(),
+    );
+    let t = w.task("one", &[("x/one.txt", "1")]);
+    wait_for("the landing to look at the runs", 180, || f.lookups() >= 1);
+    let seen = f.lookups();
+    wait_for("several more looks", 120, || f.lookups() >= seen + 5);
+    assert_eq!(cancel_log(&f), "", "the candidate's run was cancelled");
+    assert!(!w.landed(t), "landed on an unfinished run");
+    // Its own run passes; the other one is no part of the answer.
+    jobs(&f, 12, "success");
+    f.put(
+        "ci-runs.json",
+        json!([run(12, "ci.yml"), going(11, "main")]).to_string(),
+    );
+    // `run` says `@ci`, the candidate's ref.
+    wait_for("the batch to land", 180, || w.landed(t));
+    assert_eq!(cancel_log(&f), "");
+}
+
+#[test]
+fn a_job_that_fails_between_two_reads_is_the_verdict_not_the_cancellation() {
+    let f = Fake::start();
+    let w = world(&f);
+    f.put(
+        "jobs-12.json",
+        json!([job(120, "build", None), job(121, "windows", None)]).to_string(),
+    );
+    // The verdict's read sees both running; the next read sees `build` failed.
+    f.put(
+        "jobs-12-next.json",
+        json!([
+            job(120, "build", Some("failure")),
+            job(121, "windows", None)
+        ])
+        .to_string(),
+    );
+    f.put("ci-runs.json", json!([going(12, "@ci")]).to_string());
+    let t = w.task("one", &[("x/one.txt", "1")]);
+    wait_for("the task to be sent back", 180, || w.sent_back(t).is_some());
+    let why = w.sent_back(t).unwrap();
+    assert!(why.contains("build"), "{why}");
+    assert!(
+        !why.contains("windows"),
+        "a job MASON cancelled is named as failed: {why}"
+    );
+    assert_eq!(cancel_log(&f).trim(), "12");
+}
